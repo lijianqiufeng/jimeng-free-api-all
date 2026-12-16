@@ -429,6 +429,64 @@ test("history polling completes while both SSE streams stay open, without a brow
   }
 });
 
+test("a paid body reset with a submit ID and a closed subscription keep one read-only monitor", async () => {
+  resetNetwork();
+  isolateAccount("session-body-reset");
+  const id = "upscale_reset_bound_123";
+  const clock = Date.now;
+  hangStreams = true;
+  recoveryHistories = { "history-test-001": { history_list: [{
+    status: 20, history_record_id: "history-test-001", task: { submit_id: "submit-test-001" },
+  }] } };
+  try {
+    await createUpscaleTask(owner, authorization, { ...input, id });
+    await until(() => hangingStreams.length === 2);
+    const [paid, subscription] = hangingStreams;
+    paid.write(fs.readFileSync("tests/fixtures/agent-8k-success.sse"));
+    await until(() => readRow(id).provider_task_id === "submit-test-001");
+    paid.destroy(Object.assign(Error("connection reset"), { code: "ECONNRESET" }));
+    subscription.end(subscribeSse());
+    await until(() => historyIdLookups.length > 0);
+    assert.equal(readStatus(id), "running");
+    assert.ok(readRow(id).credential);
+    await Promise.all(Array.from({ length: 8 }, () => queryUpscaleTask(owner, id)));
+    assert.equal(readRow(id).checked_at, 0);
+    assert.equal(subscribeCalls, 1);
+    recoveryHistories = undefined;
+    Date.now = () => clock() + 31_000;
+    await until(() => readStatus(id) === "succeeded");
+    assert.equal(historyIdLookups.length, 2);
+    assert.equal(subscribeCalls, 1);
+    assert.equal(agentConversationSubmissions, 1);
+    assert.equal(readRow(id).credential, "");
+  } finally {
+    Date.now = clock;
+    cancelUpscaleTask(owner, id);
+  }
+});
+
+test("repeated live receipts and status reads do not rewrite an unchanged task", async () => {
+  resetNetwork();
+  isolateAccount("session-stable-read");
+  const id = "upscale_stable_read_123";
+  hangStreams = true;
+  try {
+    await createUpscaleTask(owner, authorization, { ...input, id });
+    await until(() => hangingStreams.length === 2);
+    const stream = hangingStreams[1];
+    stream.write(subscribeSse());
+    await until(() => readRow(id).history_id === "history-test-001");
+    const changes = () => (database.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    stream.write(subscribeSse());
+    await Promise.all(Array.from({ length: 10 }, () => queryUpscaleTask(owner, id)));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(changes(), before);
+    assert.equal(subscribeCalls, 1);
+    assert.equal(agentConversationSubmissions, 1);
+  } finally { cancelUpscaleTask(owner, id); }
+});
+
 test("cancel aborts an independent history read and never revives the task", async () => {
   resetNetwork();
   isolateAccount("session-history-cancel");
@@ -711,6 +769,25 @@ test("expired mismatched tool receipt remains unconfirmed with original IDs and 
   assert.equal(subscribeCalls + workspaceCreations + agentConversationSubmissions + uploads, 0);
 });
 
+test("expired automatic reads are throttled while same-account manual lookups share a fresh read", async () => {
+  resetNetwork();
+  const id = "upscale_expired_lookup_123";
+  seedExpiredOriginal(id);
+  recoveryHistories = { "history-unrelated": { history_list: [{
+    history_record_id: "history-unrelated", task: { submit_id: "submit-original" }, status: 20,
+  }] } };
+  await queryUpscaleTask(owner, id);
+  await until(() => Boolean(readRow(id).error));
+  const row = readRow(id);
+  await Promise.all(Array.from({ length: 8 }, () => queryUpscaleTask(owner, id)));
+  assert.equal(historyIdLookups.length, 1);
+  assert.deepEqual(readRow(id), row);
+  await Promise.all(Array.from({ length: 8 }, () => queryUpscaleTask(owner, id, true, row.account_id)));
+  assert.equal(historyIdLookups.length, 2);
+  assert.deepEqual(readRow(id), row);
+  assert.equal(subscribeCalls + workspaceCreations + agentConversationSubmissions + uploads, 0);
+});
+
 test("deadline final read aborts within one 15 second budget and retains original evidence", async () => {
   resetNetwork();
   const id = "upscale_recover_budget_123"; seedExpiredOriginal(id);
@@ -805,4 +882,95 @@ test("submitting row past deadline without conversation is fail-closed without a
   assert.match(String(readRow(id).error), /超时|未确认/);
   assert.equal(readRow(id).credential, "");
 });
+});
+
+function seedWrongHdMessageId(id: string) {
+  const session = "session-legacy-hd-" + id;
+  const account = isolateAccount(session);
+  database.prepare(`INSERT INTO agent_upscale_tasks
+    (id,owner,fingerprint,resolution,status,account_id,credential,workspace_id,conversation_id,reference_uri,provider_task_id,history_id,deadline)
+    VALUES (?,?,?,'8k','running',?,?,?,?,?,?,'',?)`)
+    .run(id, owner, "legacy-hd", account.id, encrypt(session), "original-workspace", "original-hd-conversation",
+      "fixture-source-uri", "original-user-message", Date.now() - 1000);
+  recoveryAssets = JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-message-id-receipt.json", "utf8"));
+  recoveryHistories = { "confirmed-history-id": { history_list: [{
+    history_record_id: "confirmed-history-id", task: { submit_id: "confirmed-generation-id" }, status: 50,
+    item_list: [{ image: { large_images: [{ image_url: RESULT_URL, width: 8192, height: 6826 }] } }],
+  }] } };
+  return account;
+}
+
+test("one original-result lookup repairs the misbound message and reads the finished 8K image", async () => {
+  resetNetwork();
+  const id = "upscale_legacy_message_123";
+  const account = seedWrongHdMessageId(id);
+  const original = readRow(id);
+  assert.equal((await queryUpscaleTask(otherOwner, id, true, account.id)).status, 404);
+  assert.equal((await queryUpscaleTask(owner, id, true, "other-account")).status, 404);
+  assert.equal((await queryUpscaleTask(owner, id, true)).status, 409);
+  assert.equal(assetQueries, 0);
+  const result = await queryUpscaleTask(owner, id, true, account.id);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "succeeded");
+  assert.equal(result.body.data[0].url, RESULT_URL);
+  const row = readRow(id);
+  assert.equal(row.id, original.id);
+  assert.equal(row.account_id, original.account_id);
+  assert.equal(row.workspace_id, original.workspace_id);
+  assert.equal(row.conversation_id, original.conversation_id);
+  assert.equal(row.reference_uri, original.reference_uri);
+  assert.equal(row.provider_task_id, "confirmed-generation-id");
+  assert.equal(row.history_id, "confirmed-history-id");
+  assert.deepEqual(historyIdLookups, [["confirmed-history-id"]]);
+  assert.equal(agentConversationSubmissions, 0);
+  assert.equal(workspaceCreations, 0);
+  assert.equal(subscribeCalls, 0);
+});
+
+test("mismatched completed history cannot replace the original binding or save an image", async () => {
+  resetNetwork();
+  const id = "upscale_legacy_mismatch_123";
+  const account = seedWrongHdMessageId(id);
+  const original = readRow(id);
+  recoveryHistories = { "confirmed-history-id": { history_list: [{
+    history_record_id: "confirmed-history-id", task: { submit_id: "someone-else" }, status: 50,
+    item_list: [{ image: { image_url: RESULT_URL } }],
+  }] } };
+  const result = await queryUpscaleTask(owner, id, true, account.id);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "running");
+  assert.equal(result.body.data, undefined);
+  assert.deepEqual(readRow(id), original);
+  assert.equal(agentConversationSubmissions, 0);
+  assert.equal(subscribeCalls, 0);
+});
+
+for (const initialHistory of ["", "chat-001"]) test("original 8K asset survives a text-only receipt and an expired local deadline: " + (initialHistory || "no ids"), async () => {
+  resetNetwork();
+  const id = initialHistory ? "upscale_v33_chat_id_001" : "upscale_v33_no_ids_001";
+  const session = "session-v33-" + id;
+  const account = isolateAccount(session);
+  database.prepare(`INSERT INTO agent_upscale_tasks (id,owner,fingerprint,status,account_id,credential,workspace_id,conversation_id,reference_uri,history_id,deadline)
+    VALUES (?,?,?, 'running',?,?,?,?,?,?,?)`).run(id, owner, "fixture", account.id, encrypt(session), "workspace-a", "conversation-asset", "tos-test-original", initialHistory, Date.now() - 10);
+  const fixture = JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-asset-recovery.json", "utf8"));
+  recoveryAssets = fixture.page;
+  recoveryHistories = {
+    "history-001": fixture.history,
+    "chat-001": { "chat-001": { generate_type: 36, history_record_id: "chat-001", status: 50, item_list: [{ image: { image_url: SOURCE_SIGNED_URL } }] } },
+  };
+  const result = await queryUpscaleTask(owner, id, true, account.id);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "succeeded");
+  assert.equal(result.body.data[0].url, "https://fixture.invalid/confirmed-8k.png");
+  assert.equal(result.body.creditsUsed, undefined);
+  const saved = readRow(id);
+  assert.equal(saved.account_id, account.id);
+  assert.equal(saved.history_id, "history-001");
+  assert.equal(saved.provider_task_id, "submission-001");
+  assert.equal(saved.reference_uri, "tos-test-original");
+  assert.equal(saved.conversation_id, "conversation-asset");
+  assert.equal(saved.workspace_id, "workspace-a");
+  assert.equal(assetQueries, 1);
+  assert.deepEqual(historyIdLookups, initialHistory ? [["chat-001"], ["history-001"]] : [["history-001"]]);
+  assert.equal(agentConversationSubmissions + subscribeCalls + workspaceCreations + uploads, 0);
 });

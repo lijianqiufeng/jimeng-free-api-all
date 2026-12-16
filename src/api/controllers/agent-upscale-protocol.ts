@@ -44,6 +44,7 @@ export type AgentAttachment = {
 
 export type AgentObservation = {
   conversationId: string;
+  requestMessageId?: string;
   submitId?: string;
   historyId?: string;
   providerLabel?: string;
@@ -153,7 +154,7 @@ export function feedAgentSse(state: AgentObservation, chunk: string): void {
 
 export function mergeAgentHistory(state: AgentObservation, history: unknown): AgentHistoryResult {
   const matched = findHistoryRecord(history, state.submitId, state.historyId);
-  if (!matched) return { status: "running" };
+  if (!matched || matched.generate_type === 36) return { status: "running" };
   const nestedSubmit = usableAgentId(matched.task?.submit_id);
   if (nestedSubmit) state.submitId = nestedSubmit;
   const status = Number(matched.status);
@@ -183,7 +184,7 @@ export function mergeAgentHistory(state: AgentObservation, history: unknown): Ag
   };
 }
 
-function applySseEvent(state: AgentObservation, event: ParseEvent): void {
+export function applySseEvent(state: AgentObservation, event: ParseEvent): void {
   if (event.type !== "event") return;
   const payload = parseJsonValue(event.data);
   if (payload === undefined) {
@@ -221,7 +222,8 @@ function inspectJson(state: AgentObservation, value: unknown, seen: Set<object>,
   if (role === "user" || role === "assistant") receipt = false;
   const conversationId = usableAgentId(record.conversation_id);
   if (conversationId && conversationId !== state.conversationId) return;
-  const submitId = receipt ? usableAgentId(record.submit_id) : undefined;
+  const observedSubmitId = usableAgentId(record.submit_id);
+  const submitId = receipt && observedSubmitId !== state.requestMessageId ? observedSubmitId : undefined;
   if (submitId && state.submitId && submitId !== state.submitId) return;
   const resolution = nestedResolutionType(record);
   const resolutionLabel = providerResolutionLabel(resolution);
@@ -246,20 +248,152 @@ function nestedResolutionType(record: Record<string, unknown>): string | undefin
   return typeof value === "string" ? value : undefined;
 }
 
-export function mergeAgentSession(state: AgentObservation, assets: unknown): void {
+type AgentSessionMessage = {
+  id?: string;
+  author?: { role?: string; name?: string };
+  metadata?: { parent_message_id?: string; conversation_id?: string };
+  content?: { content_parts?: Array<{ text?: string; file?: { uri?: string } }> };
+};
+
+function originalAgentMapping(assets: unknown, conversationId: string): Record<string, AgentSessionMessage> | undefined {
   const list = (assets as { asset_list?: any[] })?.asset_list;
   if (!Array.isArray(list)) return;
-  const session = list.map((item) => item?.agent_conversation_session?.conversation_session)
-    .find((item) => item?.conversation_id === state.conversationId);
-  if (!session?.mapping || typeof session.mapping !== "object") return;
+  const sessions = list.map((item) => item?.agent_conversation_session?.conversation_session)
+    .filter((item) => item?.conversation_id === conversationId);
+  const mapping = sessions.length === 1 ? sessions[0].mapping : undefined;
+  if (mapping && typeof mapping === "object" && !Array.isArray(mapping)) return mapping;
+}
+
+function agentRecord(value: unknown): Record<string, any> | undefined {
+  const parsed = typeof value === "string" ? parseJsonValue(value) : value;
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, any> : undefined;
+}
+
+function descendsFromUserMessage(node: AgentSessionMessage, mapping: Record<string, AgentSessionMessage>, userId: string) {
+  const seen = new Set<string>();
+  let parent = node.metadata?.parent_message_id;
+  while (parent && !seen.has(parent)) {
+    if (parent === userId) return true;
+    seen.add(parent);
+    parent = mapping[parent]?.metadata?.parent_message_id;
+  }
+  return false;
+}
+
+/** Some Agent events echo the user message ID before the actual HD tool receipt. */
+export function repairAgentUpscaleReceipt(state: AgentObservation, assets: unknown, sourceUri: string): AgentObservation | undefined {
+  const userId = state.submitId;
+  if (state.historyId || !userId || !sourceUri) return;
+  const mapping = originalAgentMapping(assets, state.conversationId);
+  const user = mapping?.[userId];
+  if (!mapping || user?.id !== userId || user.author?.role !== "user") return;
+  const files = user.content?.content_parts?.filter((part) => part.file) || [];
+  if (files.length !== 1 || files[0].file?.uri !== sourceUri) return;
+
+  const candidates = new Map<string, AgentObservation>();
+  for (const tool of Object.values(mapping)) {
+    if (tool?.author?.role !== "tool" || tool.author.name !== "dreamina_image_super_resolution"
+      || !descendsFromUserMessage(tool, mapping, userId)) continue;
+    for (const part of tool.content?.content_parts || []) {
+      const envelope = agentRecord(agentRecord(part.text)?.data);
+      const receipt = agentRecord(envelope?.data);
+      const submitId = usableAgentId(receipt?.submit_id);
+      const historyId = usableAgentId(receipt?.history_id);
+      if (!submitId || submitId === userId || !historyId || receipt?.submit_info?.code !== 0) continue;
+      const repaired = { ...createAgentObservation(state.conversationId), submitId, historyId };
+      applyCommerce(repaired, receipt?.commerce_info);
+      candidates.set(JSON.stringify([submitId, historyId]), repaired);
+    }
+  }
+  return candidates.size === 1 ? candidates.values().next().value : undefined;
+}
+
+export function mergeAgentSession(state: AgentObservation, assets: unknown): void {
+  const mapping = originalAgentMapping(assets, state.conversationId);
+  if (!mapping) return;
   // Only server tool replies contain generation receipts. User prompts and
   // assistant prose (including "已提交") cannot establish a submitted task.
-  for (const message of Object.values(session.mapping) as any[]) {
+  for (const message of Object.values(mapping)) {
     if (message?.author?.role !== "tool") continue;
     for (const part of message.content?.content_parts || []) {
       if (typeof part.text === "string") inspectJson(state, part.text, new Set());
     }
   }
+}
+
+// A conversation history describes the chat, not the generated image. The asset page
+// joins these two records by agent_history_id and the exact output item.
+type UpscaleAsset = {
+  submitId: string;
+  historyId: string;
+  itemId: string;
+  width: number;
+  height: number;
+};
+
+function conflictsWithWorkspace(value: unknown, expected: string) {
+  // Agent responses use protobuf zero for an omitted workspace. Never use it as a binding.
+  return value != null && value !== "" && value !== 0 && value !== "0" && usableAgentId(value) !== expected;
+}
+
+function verifiedHdItem(record: any, state: AgentObservation, sourceUri: string, resolution: AgentUpscaleResolution, workspace: string) {
+  if (!record || ![21, 50].includes(record.status) || !Array.isArray(record.item_list) || record.item_list.length !== 1) return;
+  if (record.generate_type !== 35 || conflictsWithWorkspace(record.workspace_id, workspace)) return;
+  const metrics = agentRecord(record.metrics_extra);
+  const draft = agentRecord(record.draft_content);
+  const components = draft?.component_list;
+  const hd = Array.isArray(components) && components.length === 1 ? components[0]?.abilities?.pro_hd : undefined;
+  const origin = hd?.postedit_param?.origin_image;
+  if (metrics?.conversationId !== state.conversationId || hd?.resolution_type !== resolution ||
+      origin?.image_uri !== sourceUri || (origin.uri && origin.uri !== sourceUri) ||
+      !Array.isArray(record.resources) || record.resources.length !== 1 || record.resources[0]?.key !== sourceUri) return;
+  const item = record.item_list[0];
+  const itemId = usableAgentId(item?.common_attr?.id);
+  const variants = item?.image?.large_images;
+  if (!itemId || !Array.isArray(variants) || variants.length !== 1) return;
+  const { width, height, image_url: url } = variants[0] || {};
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || Math.min(width, height) <= 0 ||
+      Math.max(width, height) !== (resolution === "8k" ? 8192 : 4096) || typeof url !== "string" || !/^https:\/\//i.test(url)) return;
+  return { itemId, width, height, url };
+}
+
+export function findAgentUpscaleAsset(page: any, state: AgentObservation, sourceUri: string, resolution: AgentUpscaleResolution, workspace: string): UpscaleAsset | undefined {
+  if (!sourceUri || !usableAgentId(workspace) || !usableAgentId(state.conversationId) ||
+      !Array.isArray(page?.asset_list) || !Array.isArray(page.item_meta_list)) return;
+  const matches = page.asset_list.filter((v: any) => v?.agent_conversation_session?.conversation_session?.conversation_id === state.conversationId);
+  if (matches.length !== 1) return;
+  const session = matches[0].agent_conversation_session;
+  const chat = session.conversation_session;
+  const chatId = usableAgentId(chat.history_record_id);
+  if (!chatId || matches[0].id !== chatId || [chat.workspace_id, session.workspace_id].some(id => conflictsWithWorkspace(id, workspace))) return;
+  const users = Object.values<AgentSessionMessage>(chat.mapping || {}).filter(msg => msg?.author?.role === "user");
+  const user = users[0];
+  const files = user?.content?.content_parts?.filter(part => part.file);
+  if (users.length !== 1 || !user?.id || (state.requestMessageId && user.id !== state.requestMessageId) || chat.mapping[user.id] !== user || user.metadata?.conversation_id !== state.conversationId ||
+      files?.length !== 1 || files[0].file?.uri !== sourceUri) return;
+  const entries = Object.entries<any>(session.submit_id_data_map || {});
+  if (entries.length !== 1) return;
+  const [submitId, record] = entries[0];
+  const historyId = usableAgentId(record?.history_record_id);
+  if (!usableAgentId(submitId) || !historyId || historyId === chatId || submitId === user.id ||
+      submitId !== record?.task?.submit_id || submitId !== record?.submit_id ||
+      (state.submitId && state.submitId !== user.id && state.submitId !== submitId) ||
+      (state.historyId && state.historyId !== chatId && state.historyId !== historyId)) return;
+  const item = verifiedHdItem(record, state, sourceUri, resolution, workspace);
+  const meta = page.item_meta_list.filter((v: any) => v?.agent_history_id === chatId);
+  if (!item || meta.length !== 1 || meta[0].history_id !== historyId || meta[0].item_id !== item.itemId) return;
+  return { submitId, historyId, itemId: item.itemId, width: item.width, height: item.height };
+}
+
+export function confirmAgentUpscaleAsset(asset: UpscaleAsset, history: unknown, state: AgentObservation, sourceUri: string, resolution: AgentUpscaleResolution, workspace: string): AgentObservation | undefined {
+  const { submitId, historyId } = asset;
+  const records = historyRecords(history).filter(r => r.history_record_id === historyId);
+  const record = records[0];
+  if (records.length !== 1 || record?.task?.submit_id !== submitId || record.submit_id !== submitId) return;
+  const item = verifiedHdItem(record, state, sourceUri, resolution, workspace);
+  if (!item || item.itemId !== asset.itemId || item.width !== asset.width || item.height !== asset.height) return;
+  return { ...createAgentObservation(state.conversationId), submitId, historyId,
+    providerLabel: resolution.toUpperCase(), urls: [item.url], complete: true };
 }
 
 function providerResolutionLabel(value: unknown): "4K" | "8K" | undefined {
@@ -310,7 +444,12 @@ function parseJsonValue(text: string): unknown {
 }
 
 export function findHistoryRecord(history: unknown, submitId: string | undefined, historyId?: string): Record<string, any> | undefined {
-  const records = historyRecords(history);
+  const records = historyRecords(history).filter(record => {
+    const id = usableAgentId(record.history_record_id) || usableAgentId(record.id);
+    const top = usableAgentId(record.submit_id);
+    const nested = usableAgentId(record.task?.submit_id);
+    return !(historyId && id && historyId !== id) && !(top && ((submitId && top !== submitId) || (nested && top !== nested)));
+  });
   if (submitId) {
     const matched = records.find((record) => String(record?.task?.submit_id || "") === submitId);
     if (matched) return matched;

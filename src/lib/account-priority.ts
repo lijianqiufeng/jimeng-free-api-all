@@ -19,16 +19,47 @@ export function assertNewAccountAllowed(id: string, paid = true) {
 }
 
 type Candidate = { id: string; status: { totalCredit: number | null; error?: string; checkedAt: string | null } };
+
+const earlyVideoRetirement = accountPriority?.primaryVideoShortfallLimit === 2;
+if (earlyVideoRetirement) {
+    database.exec(`CREATE TABLE IF NOT EXISTS jimeng_primary_video_checks (
+        seq INTEGER PRIMARY KEY, account_id TEXT NOT NULL, task_id TEXT NOT NULL,
+        insufficient INTEGER NOT NULL CHECK(insufficient IN (0,1)), UNIQUE(account_id, task_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_jimeng_primary_video_checks_recent ON jimeng_primary_video_checks(account_id, seq DESC)`);
+}
+
+export function newVideoAccountAllowed(id: string, connection = database) {
+    if (!newAccountAllowed(id)) return false;
+    if (!earlyVideoRetirement || id !== accountPriority?.primaryAccountId) return true;
+    const recent = connection.prepare("SELECT insufficient FROM jimeng_primary_video_checks WHERE account_id=? ORDER BY seq DESC LIMIT 2").all(id) as Array<{ insufficient: number }>;
+    return recent.length < 2 || recent.some(({ insufficient }) => insufficient === 0);
+}
+
+/** Called in the same write transaction as admission or freezing the full quote. */
+export function recordPrimaryVideoCheck(connection: typeof database, accountId: string, taskId: string, insufficient: boolean) {
+    if (earlyVideoRetirement && accountId === accountPriority?.primaryAccountId && newVideoAccountAllowed(accountId, connection)) {
+        // A queued task can become affordable before it is assigned. A confirmed full quote ends that streak.
+        connection.prepare(`INSERT INTO jimeng_primary_video_checks(account_id,task_id,insufficient) VALUES(?,?,?)
+            ON CONFLICT(account_id,task_id) DO UPDATE SET insufficient=0, seq=(SELECT max(seq)+1 FROM jimeng_primary_video_checks)
+            WHERE excluded.insufficient=0 AND jimeng_primary_video_checks.insufficient=1`).run(accountId, taskId, Number(insufficient));
+    }
+}
+
+export function confirmedVideoFunding(account: Candidate, quote: number | undefined, held: number) {
+    const balance = spendableJimengCredits(account.id, account.status.totalCredit);
+    const age = Date.now() - Date.parse(account.status.checkedAt || "");
+    if (account.status.error || balance === null || !(age >= 0 && age < 10_000) || quote === undefined || !Number.isFinite(quote) || quote <= 0 || !Number.isFinite(held) || held < 0) return;
+    return balance - held >= Math.max(5, quote);
+}
+
 /** Funding is checked before busy slots: a funded primary waits, without spending the fallback. */
 export function preferredNewAccountIds(accounts: Candidate[], paid: boolean, minimumCredits?: ReadonlyMap<string, number>, reserved?: ReadonlyMap<string, number>) {
     if (!accountPriority || !paid) return undefined;
     const primary = accounts.find((account) => account.id === accountPriority.primaryAccountId && newAccountAllowed(account.id));
     if (primary) {
-        const required = Math.max(5, minimumCredits?.get(primary.id) ?? (minimumCredits ? Infinity : 5));
-        const held = reserved?.get(primary.id) || 0;
-        const unknown = primary.status.error || primary.status.totalCredit === null || !Number.isFinite(primary.status.totalCredit)
-            || !(Date.now() - Date.parse(primary.status.checkedAt || "") < 10_000) || !Number.isFinite(required) || !Number.isFinite(held);
-        if (!paid || unknown || (spendableJimengCredits(primary.id, primary.status.totalCredit, held) ?? 0) >= required) return new Set([primary.id]);
+        const quote = minimumCredits ? minimumCredits.get(primary.id) : 5;
+        if (confirmedVideoFunding(primary, quote, reserved?.get(primary.id) ?? 0) !== false) return new Set([primary.id]);
     }
     return new Set([accountPriority.fallbackAccountId]);
 }

@@ -16,6 +16,10 @@ import { seedanceBrowser, usesSeedanceBrowser } from "@/lib/seedance-browser.ts"
 
 type VideoSubmissionReceipt = { kind: "business-error"; httpStatus: number; code: number; message: string; receivedAt: number; responseJsonHash: string; acceptanceIdentity: boolean; logId?: string };
 const videoSubmissionReceipts = new WeakMap<Error, VideoSubmissionReceipt>();
+const videoSubmissionTransportErrors = new WeakMap<Error, string>();
+const videoSubmitTransportCodes = new Set(["ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EPIPE"]);
+export const isVideoSubmitTransportCode = (code: unknown): code is string => typeof code === "string" && videoSubmitTransportCodes.has(code);
+export const videoSubmissionTransportError = (error: unknown) => error instanceof Error ? videoSubmissionTransportErrors.get(error) : undefined;
 export const videoSubmissionReceipt = (error: unknown) => error instanceof Error ? videoSubmissionReceipts.get(error) : undefined;
 const videoRequestScope = new AsyncLocalStorage<{ signal: AbortSignal; pending: Set<Promise<unknown>> }>();
 export const videoRequestSignal = () => videoRequestScope.getStore()?.signal;
@@ -280,6 +284,10 @@ async function requestCore(
     catch (error) {
       lastError = error;
       if (signal?.aborted) break;
+      if (method.toLowerCase() === "post" && uri === "/mweb/v1/aigc_draft/generate" && options.onSubmitting
+        && axios.isAxiosError(error) && error.request && !error.response && isVideoSubmitTransportCode(error.code)) {
+        videoSubmissionTransportErrors.set(error, error.code);
+      }
       const safeCode = typeof error?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(error.code) ? error.code : "unknown";
       const status = Number(error?.response?.status);
       logger.error(`请求失败 (尝试 ${retries + 1}/${maxRetries + 1}) code=${safeCode} status=${Number.isInteger(status) ? status : "-"}`);

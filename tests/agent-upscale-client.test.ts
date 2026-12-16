@@ -9,6 +9,7 @@ import {
   ensureAgentWorkspace,
   prepareAgentAttachment,
   queryAgentHistory,
+  recoverAgentSession,
   readAgentImageInfo,
   readDataUrlDimensions,
   readWorkspaceId,
@@ -198,7 +199,7 @@ axios.defaults.adapter = async (config) => {
   }
   if (url.includes("/get_asset_list") && recoveryAssets) {
     recoveryRequests.push({ path: "session", body: body(config) });
-    return ok(recoveryAssets);
+    return ok(Array.isArray(recoveryAssets) ? recoveryAssets.shift() : recoveryAssets);
   }
   throw Error("unmocked axios network forbidden");
 };
@@ -620,4 +621,66 @@ test("stream consume decodes a UTF-8 character split across chunks", async () =>
   await consumeAgentStream(stream, observation, Date.now() + 1000);
   assert.equal(observation.historyId, "记录-001");
   assert.equal(observation.conversationId, "conv-utf8");
+});
+
+test("simultaneous paid and subscription streams keep separate partial SSE lines", async () => {
+  const state = createAgentObservation("same");
+  const paid = new PassThrough(), workspace = new PassThrough();
+  const left = consumeAgentStream(paid, state, Date.now() + 1500);
+  const right = consumeAgentStream(workspace, state, Date.now() + 1500, { matchConversation: true });
+  paid.write('data: {"type":"conversation_created","conversation_id":"sa');
+  await new Promise(resolve => setImmediate(resolve));
+  workspace.end('data: {"conversation_id":"same","submit_id":"real","history_id":"real-history"}\n\n');
+  await right;
+  paid.end('me"}\n\n');
+  await left;
+  assert.equal(state.submitId, "real");
+  assert.equal(state.historyId, "real-history");
+  assert.equal(state.conversationId, "same");
+});
+
+test("scoped completed assets use the original workspace and a single history lookup with no create request", async () => {
+  const before = [conversationPosts, workspaceCreateBodies.length];
+  const fixture = JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-asset-recovery.json", "utf8"));
+  recoveryAssets = fixture.page;
+  recoveryHistories = { "history-001": fixture.history };
+  recoveryRequests = [];
+  try {
+    const state = createAgentObservation("conversation-asset");
+    const done = await recoverAgentSession("session-a", "workspace-a", state, undefined, "tos-test-original", "8k", true);
+    assert.equal(done?.historyId, "history-001");
+    assert.deepEqual(done?.urls, ["https://fixture.invalid/confirmed-8k.png"]);
+    assert.deepEqual(recoveryRequests.map(r => r.path), ["session", "history"]);
+    const page = recoveryRequests[0].body;
+    assert.equal(page.channel, "asset_page");
+    assert.equal(page.workspace_id, "workspace-a");
+    assert.equal(page.by_local_item, true);
+    assert.deepEqual(recoveryRequests[1].body.history_ids, ["history-001"]);
+    assert.deepEqual([conversationPosts, workspaceCreateBodies.length], before);
+  } finally { recoveryAssets = recoveryHistories = undefined; }
+});
+
+test("old results follow the provider cursor and are never selected from neighbouring conversations", async () => {
+  const fixture = JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-asset-recovery.json", "utf8"));
+  const other = structuredClone(fixture.page);
+  other.asset_list[0].agent_conversation_session.conversation_session.conversation_id = "someone-else";
+  recoveryAssets = [{ ...other, has_more: true, next_offset: 24 }, fixture.page];
+  recoveryHistories = { "history-001": fixture.history };
+  recoveryRequests = [];
+  const count = conversationPosts;
+  try {
+    const state = createAgentObservation("conversation-asset");
+    const result = await recoverAgentSession("session-a", "workspace-a", state, undefined, "tos-test-original", "8k", true);
+    assert.equal(result?.historyId, "history-001");
+    assert.deepEqual(recoveryRequests.filter(r => r.path === "session").map(r => r.body.offset), [0, 24]);
+    assert.equal(conversationPosts, count);
+  } finally { recoveryAssets = recoveryHistories = undefined; }
+});
+
+test("a cancelled original result read sends no asset or history request", async () => {
+  recoveryRequests = [];
+  const state = createAgentObservation("conversation-asset");
+  const signal = AbortSignal.abort();
+  assert.equal(await recoverAgentSession("session-a", "workspace-a", state, signal, "tos-test-original", "8k"), undefined);
+  assert.deepEqual(recoveryRequests, []);
 });

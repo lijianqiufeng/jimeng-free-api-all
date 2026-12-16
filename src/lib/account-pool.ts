@@ -3,10 +3,10 @@ import crypto from "crypto";
 import fs from "fs-extra";
 import path from "path";
 
-import { getCredit, request, videoRequestSignal } from "@/api/controllers/core.ts";
+import { getCredit, isVideoSubmitTransportCode, request, videoRequestSignal } from "@/api/controllers/core.ts";
 
 import { jimengCreditFloor, spendableJimengCredits } from "./credit-floor.ts";
-import { newAccountAllowed, preferredNewAccountIds } from "./account-priority.ts";
+import { accountPriority, confirmedVideoFunding, newAccountAllowed, newVideoAccountAllowed, preferredNewAccountIds, recordPrimaryVideoCheck } from "./account-priority.ts";
 
 const DB_PATH = process.env.DB_PATH || "./data/jimeng.db";
 const TABLE = "jimeng_accounts";
@@ -355,6 +355,24 @@ export function videoReservedCredits(task: Pick<VideoSubmissionTask, "id" | "acc
   } catch { return Infinity; }
 }
 
+/** Only this process's fully drained paid transport qualifies. Old unknown rows have no such evidence. */
+export function videoSubmissionTransportDrained(task: VideoSubmissionTask): boolean {
+  if (task.kind !== "video" || !["uncertain", "canceled"].includes(task.status) || task.provider_status !== "uncertain"
+    || task.provider_hold !== 1 || task.history_id || task.result || !task.account_id
+    || !Number.isSafeInteger(task.paid_started_at) || !(task.paid_started_at! > 0) || !task.quote_json) return false;
+  try {
+    const quote = JSON.parse(task.quote_json), receipt = quote.submissionReceipt, drain = quote.submissionTransportDrain;
+    return quote.taskId === task.id && quote.accountId === task.account_id && Number.isSafeInteger(quote.estimatedCredits) && quote.estimatedCredits > 0
+      && typeof quote.submitId === "string" && Boolean(quote.submitId) && typeof quote.draftId === "string" && Boolean(quote.draftId)
+      && receipt?.kind === "unconfirmed" && receipt.acceptanceIdentity !== true && isVideoSubmitTransportCode(receipt.code)
+      && drain?.kind === "transport_drained" && drain.taskId === task.id && drain.accountId === task.account_id
+      && drain.paidStartedAt === task.paid_started_at && drain.submitId === quote.submitId && drain.draftId === quote.draftId
+      && drain.code === receipt.code && drain.observedAt === receipt.receivedAt && Number.isSafeInteger(drain.observedAt)
+      && drain.observedAt >= task.paid_started_at! && Number.isSafeInteger(drain.drainedAt)
+      && drain.drainedAt >= drain.observedAt && drain.drainedAt <= Date.now();
+  } catch { return false; }
+}
+
 /** An exact operator reconciliation releases only this unknown submission slot, never its funds. */
 export function videoSubmissionReconciled(task: VideoSubmissionTask): boolean {
   if (task.kind !== "video" || !["uncertain", "canceled"].includes(task.status) || task.provider_status !== "uncertain" || task.provider_hold !== 1 || task.history_id || task.result || !task.account_id || !Number.isSafeInteger(task.paid_started_at) || !(task.paid_started_at! > 0) || !task.quote_json) return false;
@@ -374,7 +392,8 @@ export function videoAccountUsage(): Map<string, { active: number; rendering: nu
   const usage = new Map<string, { active: number; rendering: number; billingPending: number; reservedCredits: number }>();
   const held = db.prepare(`SELECT * FROM canvas_tasks WHERE kind='video' AND ${hasHold ? "provider_hold=1" : "status IN ('submitting','running')"}`).all() as VideoSubmissionTask[];
   for (const task of held) {
-    let active = !videoSubmissionReconciled(task), rendering = 0, billingPending = 0;
+    const released = videoSubmissionReconciled(task), drained = !released && videoSubmissionTransportDrained(task);
+    let active = !released && !drained, rendering = 0, billingPending = 0;
     if (task.account_id && task.history_id && task.provider_status === "running") {
       active = false;
       rendering = 1;
@@ -409,7 +428,7 @@ export function selectAccount(strategy: AccountSelectionStrategy = "least_failur
     const usage = video ? videoAccountUsage() : new Map<string, { active: number; reservedCredits: number }>();
     const active = (id: string) => usage.get(id)?.active || 0;
     const available = (row: AccountRow) => spendableJimengCredits(row.id, row.total_credit, usage.get(row.id)?.reservedCredits || 0) ?? 0;
-    const allowed = rows.filter((row) => (!model || newAccountAllowed(row.id, paid)) && (!eligibleAccountIds || eligibleAccountIds.has(row.id)) && accountSupportsModel(row.name, model, video) && (!paid || video || !jimengCreditFloor(row.id)));
+    const allowed = rows.filter((row) => (!model || (video ? newVideoAccountAllowed(row.id, db) : newAccountAllowed(row.id, paid))) && (!eligibleAccountIds || eligibleAccountIds.has(row.id)) && accountSupportsModel(row.name, model, video) && (!paid || video || !jimengCreditFloor(row.id)));
     const priority = model ? preferredNewAccountIds(allowed.map(toPublic), paid, minimumCredits, new Map([...usage].map(([id, item]) => [id, item.reservedCredits]))) : undefined;
     const eligible = allowed.filter((row) => (!priority || priority.has(row.id)) && (!paid || row.total_credit !== null && available(row) >= Math.max(MIN_PAID_CREDIT, minimumCredits ? minimumCredits.get(row.id) ?? Infinity : 0)) && (!video || active(row.id) < videoLimit) && (!requireRecentStatus || !row.status_error && Date.now() - Date.parse(row.status_checked_at || "") < 10_000));
     // Five credits is an admission floor, not the price of a VIP video.
@@ -450,11 +469,18 @@ export function reserveVideoAccount(taskId: string, perAccount: number, total: n
     const task = db.prepare("SELECT owner, model, requested_account_id FROM canvas_tasks WHERE id=? AND kind='video' AND status='queued'").get(taskId) as { owner: number; model: string; requested_account_id: string } | undefined;
     if (!task || !db.prepare("SELECT 1 FROM api_keys WHERE id=? AND enabled=1").get(task.owner)) return;
     const usage = videoAccountUsage();
-    const accounts = listAccounts().filter(account => newAccountAllowed(account.id) && accountSupportsModel(account.name, task.model, true));
-    // Unknown receipts keep their submission lock; accepted histories render independently.
+    const allowed = task.requested_account_id ? newAccountAllowed : (id: string) => newVideoAccountAllowed(id, db);
+    const accounts = listAccounts().filter(account => allowed(account.id) && accountSupportsModel(account.name, task.model, true));
+    // Only active submissions and unknown receipts without proven local drain occupy the transport lane.
     if ([...usage.values()].reduce((sum, account) => sum + account.active, 0) >= total) return;
     const available = accounts.filter(account => account.enabled && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()) && (!task.requested_account_id || task.requested_account_id === account.id));
     const priority = task.requested_account_id ? undefined : preferredNewAccountIds(available, true, minimumCredits, new Map([...usage].map(([id, item]) => [id, item.reservedCredits])));
+    if (!task.requested_account_id && accountPriority?.primaryVideoShortfallLimit === 2 && priority?.has(accountPriority.fallbackAccountId)) {
+      const primary = available.find(account => account.id === accountPriority.primaryAccountId);
+      if (primary && confirmedVideoFunding(primary, minimumCredits?.get(primary.id), usage.get(primary.id)?.reservedCredits ?? 0) === false) {
+        recordPrimaryVideoCheck(db, primary.id, taskId, true);
+      }
+    }
     const eligible = available.filter(account => (!priority || priority.has(account.id)) && !account.status.error && Date.now() - Date.parse(account.status.checkedAt || "") < 10_000 && (spendableJimengCredits(account.id, account.status.totalCredit, usage.get(account.id)?.reservedCredits || 0) ?? 0) >= Math.max(MIN_PAID_CREDIT, minimumCredits ? minimumCredits.get(account.id) ?? Infinity : 0) && (usage.get(account.id)?.active || 0) < perAccount);
     if (!eligible.length) return;
     const selected = task.requested_account_id ? selectAccountById(task.requested_account_id, task.model, true) : selectAccount("round_robin", task.model, true, perAccount, minimumCredits, new Set(eligible.map(account => account.id)));

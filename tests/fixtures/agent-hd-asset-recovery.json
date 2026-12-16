@@ -1,0 +1,168 @@
+{
+  "page": {
+    "asset_list": [
+      {
+        "id": "chat-001",
+        "agent_conversation_session": {
+          "conversation_session": {
+            "conversation_id": "conversation-asset",
+            "history_record_id": "chat-001",
+            "workspace_id": 0,
+            "mapping": {
+              "user-001": {
+                "id": "user-001",
+                "author": {
+                  "role": "user"
+                },
+                "metadata": {
+                  "conversation_id": "conversation-asset"
+                },
+                "content": {
+                  "content_parts": [
+                    {
+                      "file": {
+                        "uri": "tos-test-original"
+                      }
+                    },
+                    {
+                      "text": "帮我8k高清放大，细节生成程度20"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "workspace_id": 0,
+          "submit_id_data_map": {
+            "submission-001": {
+              "generate_type": 35,
+              "history_record_id": "history-001",
+              "submit_id": "submission-001",
+              "task": {
+                "submit_id": "submission-001"
+              },
+              "status": 50,
+              "resources": [
+                {
+                  "key": "tos-test-original"
+                }
+              ],
+              "draft_content": "{\"component_list\":[{\"abilities\":{\"pro_hd\":{\"resolution_type\":\"8k\",\"postedit_param\":{\"origin_image\":{\"uri\":\"tos-test-original\",\"image_uri\":\"tos-test-original\"}}}}}]}",
+              "metrics_extra": "{\"conversationId\":\"conversation-asset\"}",
+              "item_list": [
+                {
+                  "common_attr": {
+                    "id": "item-001"
+                  },
+                  "image": {
+                    "large_images": [
+                      {
+                        "width": 5215,
+                        "height": 8192,
+                        "image_url": "https://fixture.invalid/confirmed-8k.png"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "item_meta_list": [
+      {
+        "item_id": "item-001",
+        "history_id": "history-001",
+        "agent_history_id": "chat-001"
+      }
+    ]
+  },
+  "legacy": {
+    "asset_list": [
+      {
+        "agent_conversation_session": {
+          "conversation_session": {
+            "conversation_id": "conversation-asset",
+            "history_record_id": "chat-001",
+            "workspace_id": 0,
+            "mapping": {
+              "user-001": {
+                "id": "user-001",
+                "author": {
+                  "role": "user"
+                },
+                "metadata": {
+                  "conversation_id": "conversation-asset"
+                },
+                "content": {
+                  "content_parts": [
+                    {
+                      "file": {
+                        "uri": "tos-test-original"
+                      }
+                    },
+                    {
+                      "text": "帮我8k高清放大，细节生成程度20"
+                    }
+                  ]
+                }
+              },
+              "tool": {
+                "author": {
+                  "role": "tool",
+                  "name": "dreamina_image_super_resolution"
+                },
+                "metadata": {
+                  "parent_message_id": "user-001",
+                  "conversation_id": "conversation-asset"
+                },
+                "content": {
+                  "content_parts": [
+                    {
+                      "text": "提交了如下1个产物，如需使用请先查询生成状态\n- 类型：图片\n- 结果：资源ID(resource_id): demo_8k"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "history": {
+    "history-001": {
+      "generate_type": 35,
+      "history_record_id": "history-001",
+      "submit_id": "submission-001",
+      "task": {
+        "submit_id": "submission-001"
+      },
+      "status": 50,
+      "resources": [
+        {
+          "key": "tos-test-original"
+        }
+      ],
+      "draft_content": "{\"component_list\":[{\"abilities\":{\"pro_hd\":{\"resolution_type\":\"8k\",\"postedit_param\":{\"origin_image\":{\"uri\":\"tos-test-original\",\"image_uri\":\"tos-test-original\"}}}}}]}",
+      "metrics_extra": "{\"conversationId\":\"conversation-asset\"}",
+      "item_list": [
+        {
+          "common_attr": {
+            "id": "item-001"
+          },
+          "image": {
+            "large_images": [
+              {
+                "width": 5215,
+                "height": 8192,
+                "image_url": "https://fixture.invalid/confirmed-8k.png"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

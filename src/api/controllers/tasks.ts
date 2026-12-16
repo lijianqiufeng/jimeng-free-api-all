@@ -1,14 +1,14 @@
-import { officialAssetReader } from "./official-image-export.ts";
+import { officialAssetReader, officialImageExportEnabled, officialImageItems, originalImageIdentity } from "./official-image-export.ts";
 import crypto from "node:crypto";
 import { jimengCreditFloor, spendableJimengCredits } from "@/lib/credit-floor.ts";
-import { accountPriority, assertNewAccountAllowed, newAccountAllowed } from "@/lib/account-priority.ts";
+import { accountPriority, assertNewAccountAllowed, confirmedVideoFunding, newAccountAllowed, newVideoAccountAllowed, recordPrimaryVideoCheck } from "@/lib/account-priority.ts";
 import { link, mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { database, validateApiKey } from "@/lib/database.ts";
-import accountPool, { accountTier, accountSupportsModel, requiresPaidCredit, isVideoSubmissionAccount, encrypt, decrypt, markFailure, markSuccess, readAccountSessionById, reserveVideoAccount, videoAccountUsage, videoSubmissionReconciled, videoReservedCredits, VIDEO_ACCOUNT_SUBMISSION_CONCURRENCY } from "@/lib/account-pool.ts";
+import accountPool, { accountTier, accountSupportsModel, requiresPaidCredit, isVideoSubmissionAccount, encrypt, decrypt, markFailure, markSuccess, readAccountSessionById, reserveVideoAccount, videoAccountUsage, videoSubmissionReconciled, videoSubmissionTransportDrained, videoReservedCredits, VIDEO_ACCOUNT_SUBMISSION_CONCURRENCY } from "@/lib/account-pool.ts";
 import { accountFailureCooldown, refreshVideoAccountBalances, resolveAuthorization } from "./auth.ts";
 import { generateImages } from "./images.ts";
-import { request, videoSubmissionReceipt, withVideoRequestSignal, drainVideoRequests } from "./core.ts";
+import { request, videoSubmissionReceipt, videoSubmissionTransportError, withVideoRequestSignal, drainVideoRequests } from "./core.ts";
 import { taskHistory, taskInput, taskResult } from "./task-contract.ts";
 import { quoteSeedanceDraftUpgrade, submitSeedanceDraftUpgrade, submitSeedanceVideo, type SeedanceSubmitHooks } from "./seedance.ts";
 import { assertDraftSourceAvailable, readDraftSource } from "./seedance-draft-protocol.ts";
@@ -76,13 +76,15 @@ function videoQueueReason(task: Task) {
   const usage = videoAccountUsage();
   if (accounts.every(account => (usage.get(account.id)?.active || 0) >= VIDEO_ACCOUNT_SUBMISSION_CONCURRENCY)) {
     const unknown = database.prepare("SELECT id,kind,account_id,status,provider_status,provider_hold,paid_started_at,history_id,result,quote_json FROM canvas_tasks WHERE kind='video' AND account_id=? AND provider_hold=1 AND (provider_status='uncertain' OR status='uncertain')");
-    return accounts.some(account => (unknown.all(account.id) as Task[]).some(item => !videoSubmissionReconciled(item))) ? "前序视频提交回执待确认，需核对原任务后释放账号；本视频尚未提交即梦" : "等待账号当前素材上传与提交完成，本视频尚未提交即梦";
+    return accounts.some(account => (unknown.all(account.id) as Task[]).some(item => !videoSubmissionReconciled(item) && !videoSubmissionTransportDrained(item))) ? "前序视频提交回执待确认，需核对原任务后释放账号；本视频尚未提交即梦" : "等待账号当前素材上传与提交完成，本视频尚未提交即梦";
   }
   return "等待账号余额、官方报价或提交名额确认，本视频尚未提交即梦";
 }
 const publicTask = (task: Task) => {
   const queueReason = task.kind === "video" && task.status === "queued" ? videoQueueReason(task) : undefined;
-  const error = videoSubmissionReconciled(task) ? "已人工确认官网无对应记录并解除提交占槽；原任务与积分预留仍待核对，未重新生成" : task.error || queueReason;
+  const error = videoSubmissionReconciled(task) ? "已人工确认官网无对应记录并解除提交占槽。原任务待核，积分预留保留"
+    : videoSubmissionTransportDrained(task) ? "即梦回执待确认，本地提交槽已释放。原任务待核，积分预留保留"
+    : task.error || queueReason;
   return { id: task.id, ...imagePaymentState(task), status: task.kind === "video" && task.provider_hold && task.status === "failed" ? "uncertain" : ["submitting", "preparing"].includes(task.status) ? "running" : task.status, model: task.model, ...(task.result && task.status !== "canceled" ? { data: JSON.parse(task.result).map((item: any) => ({ ...item, ...(task.model === "jimeng-video-seedance-2.5-draft" ? { jimengMode: task.source_task_id ? "final" : "draft" } : {}) })) } : {}), ...draftUpgradeState(task), ...videoBillingState(task), ...(error ? { error } : {}), ...(queueReason ? { queueReason } : {}), ...(task.kind === "video" ? { accountId: task.account_id || null, ...(task.paid_started_at > 0 && task.quote_json ? { quote: JSON.parse(task.quote_json) } : {}), creditBefore: task.credit_before, deadlineAt: task.deadline, providerStatus: task.provider_status || task.status, providerHold: Boolean(task.provider_hold) } : task.status === "canceled" && !task.fingerprint && !task.account_id ? { providerHold: false, providerStatus: "canceled" } : {}) };
 };
 const videoQueueRoot = path.join(path.dirname(process.env.DB_PATH || "./data/jimeng.db"), "private", "video-queue");
@@ -125,7 +127,7 @@ async function enqueueVideo(owner: number, authorization: string, input: ReturnT
   const key = validateApiKey(authorization.replace(/^Bearer\s+/i, ""));
   if (!key.valid || key.apiKeyId !== owner) throw Error("API Key 无效");
   const source = "sourceTaskId" in input ? sourceForUpgrade(input.sourceTaskId, owner) : null;
-  if (!accountPool.list().some(account => account.enabled && accountSupportsModel(account.name, input.model, true))) throw Error("没有可用于视频生成的 _超级账号；须启用、未冷却且至少 5 积分，未提交生成");
+  if (!accountPool.list().some(account => account.enabled && (source || newVideoAccountAllowed(account.id)) && accountSupportsModel(account.name, input.model, true))) throw Error("没有可用于视频生成的 _超级账号；须启用、未冷却且至少 5 积分，未提交生成");
   if (source && requestedAccountId && requestedAccountId !== source.task.account_id) throw Error("原样片账号绑定不匹配，未提交高清生成");
   if (source) requestedAccountId = source.task.account_id;
   if (requestedAccountId) {
@@ -162,13 +164,29 @@ async function enqueueVideo(owner: number, authorization: string, input: ReturnT
 function startVideoDispatch(task: Task, token: string) {
   if (videoDispatches.has(task.id)) return;
   const controller = new AbortController();
-  const done = Promise.resolve().then(() => withVideoRequestSignal(controller.signal, () => dispatchVideo(task, token, controller.signal))).catch(() => {
-    logger.warn(`视频派发清理未完成，保留原任务 ${task.id}`);
-  }).finally(() => {
-    videoDispatches.delete(task.id);
-    void runVideoQueueTick().catch(() => undefined);
+  const done = Promise.resolve().then(async () => {
+    let drain: Awaited<ReturnType<typeof dispatchVideo>> = undefined;
+    try { drain = await withVideoRequestSignal(controller.signal, () => dispatchVideo(task, token, controller.signal)); }
+    catch { logger.warn(`视频派发清理未完成，保留原任务 ${task.id}`); }
+    finally {
+      videoDispatches.delete(task.id);
+      try { if (drain) recordDrainedVideoSubmission(task, drain); }
+      catch { logger.warn(`视频提交退出证据未保存，保留原任务 ${task.id}`); }
+      void runVideoQueueTick().catch(() => undefined);
+    }
   });
   videoDispatches.set(task.id, { controller, done });
+}
+
+function recordDrainedVideoSubmission(task: Task, evidence: { code: string; paidStartedAt: number; observedAt: number }) {
+  const current = get(task.id);
+  if (!current || current.account_id !== task.account_id || current.paid_started_at !== evidence.paidStartedAt || videoSubmissionReconciled(current)) return;
+  const quote = JSON.parse(current.quote_json || "null");
+  const submissionTransportDrain = { kind: "transport_drained", taskId: task.id, accountId: task.account_id, submitId: quote?.submitId, draftId: quote?.draftId, ...evidence, drainedAt: Date.now() };
+  const snapshot = JSON.stringify({ ...quote, submissionTransportDrain });
+  if (!videoSubmissionTransportDrained({ ...current, quote_json: snapshot })) return;
+  database.prepare("UPDATE canvas_tasks SET quote_json=? WHERE id=? AND account_id=? AND paid_started_at=? AND status IN ('uncertain','canceled') AND provider_status='uncertain' AND provider_hold=1 AND history_id='' AND result='' AND quote_json IS ?")
+    .run(snapshot, task.id, task.account_id, evidence.paidStartedAt, current.quote_json);
 }
 
 async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
@@ -189,7 +207,7 @@ async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
       try { await accountPool.refreshStatus(task.account_id); }
       catch { throw Error("当前账号积分余额未确认，未提交生成；请稍后重试"); }
       beforeSubmit();
-      database.transaction(() => {
+      const shortfall = database.transaction(() => {
         const account = accountPool.get(task.account_id);
         if (!account.enabled || !accountSupportsModel(account.name, task.model, true) || account.cooldownUntil && Date.parse(account.cooldownUntil) > Date.now() || account.status.error || !Number.isFinite(account.status.totalCredit) || !(Date.now() - Date.parse(account.status.checkedAt || "") < 10_000)) throw Error("当前账号积分余额未确认，未提交生成；请稍后重试");
         const snapshot = JSON.stringify({ ...quote, taskId: task.id, accountId: task.account_id, accountName: account.name, accountTier: accountTier(account.name), ...(task.source_task_id ? { operation: "generate-from-draft", sourceTaskId: task.source_task_id } : {}) });
@@ -197,9 +215,15 @@ async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
         const held = database.prepare("SELECT id,account_id,quote_json FROM canvas_tasks WHERE kind='video' AND provider_hold=1 AND account_id=? AND id!=?").all(task.account_id, task.id) as Array<Pick<Task, "id" | "account_id" | "quote_json">>;
         const reserved = held.reduce((sum, item) => sum + videoReservedCredits(item), 0);
         const available = spendableJimengCredits(account.id, account.status.totalCredit, reserved) ?? 0;
-        if (available < Math.max(5, quote.estimatedCredits)) throw Error(`当前账号可用积分 ${available}，本次视频报价 ${quote.estimatedCredits}，积分不足，未提交生成`);
+        const primaryFunding = !task.requested_account_id && account.id === accountPriority?.primaryAccountId ? confirmedVideoFunding(account, quote.estimatedCredits, reserved) : undefined;
+        if (available < Math.max(5, quote.estimatedCredits)) {
+          if (primaryFunding === false) recordPrimaryVideoCheck(database, account.id, task.id, true);
+          return `当前账号可用积分 ${available}，本次视频报价 ${quote.estimatedCredits}，积分不足，未提交生成`;
+        }
         if (!database.prepare("UPDATE canvas_tasks SET quote_json=?, credit_before=? WHERE id=? AND status='preparing' AND paid_started_at=0 AND account_id=?").run(snapshot, account.status.totalCredit, task.id, task.account_id).changes) throw Error("原账号报价保存失败，未提交生成");
+        if (primaryFunding === true) recordPrimaryVideoCheck(database, account.id, task.id, false);
       }).immediate();
+      if (shortfall) throw Error(shortfall);
     }, onSubmitting: () => {
       beforeSubmit();
       const quote = JSON.parse(get(task.id)?.quote_json || "null");
@@ -231,7 +255,8 @@ async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
     const receipt = videoSubmissionReceipt(error);
     const rejected = paid && Boolean(receipt && !receipt.acceptanceIdentity && current.paid_started_at > 0 && current.provider_hold);
     const hold = paid && !rejected;
-    const diagnostic = String(error?.code || error?.cause?.code || code || "");
+    const transportCode = hold && !receipt && !signal.aborted ? videoSubmissionTransportError(error) : undefined;
+    const diagnostic = String(transportCode || error?.code || error?.cause?.code || code || "");
     const observation = receipt || { kind: "unconfirmed", code: /^[A-Za-z0-9_.-]{1,60}$/.test(diagnostic) ? diagnostic : "unknown", receivedAt: Date.now() };
     logger.warn(`视频任务失败 ${JSON.stringify({ id: task.id, model: task.model, phase: paid ? "submission" : "preparation", code: Number.isInteger(error?.upstreamCode) ? error.upstreamCode : /^[A-Za-z0-9_.-]{1,60}$/.test(diagnostic) ? diagnostic : "unknown", receipt: observation, ...(/^web_risk_control_[a-z_]{1,100}$/.test(error?.riskReason) ? { riskReason: error.riskReason } : {}), ...(/^[a-fA-F0-9]{16,64}$/.test(error?.upstreamLogId) ? { upstreamLogId: error.upstreamLogId } : {}) })}`);
     const cooldown = accountFailureCooldown(error);
@@ -242,6 +267,7 @@ async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
     const saved = database.prepare("UPDATE canvas_tasks SET status=CASE WHEN status='canceled' THEN status ELSE ? END, provider_status=?, provider_hold=?, credential=CASE WHEN ?=1 THEN credential ELSE '' END, error=CASE WHEN status='canceled' THEN error ELSE ? END, quote_json=CASE WHEN json_valid(quote_json) THEN json_set(quote_json,'$.submissionReceipt',json(?)) ELSE quote_json END WHERE id=? AND account_id=? AND history_id='' AND result='' AND status!='succeeded' AND paid_started_at=? AND provider_hold=? AND quote_json IS ?").run(hold ? "uncertain" : "failed", hold ? "uncertain" : "failed", Number(hold), Number(hold), reason, JSON.stringify(observation), task.id, task.account_id, current.paid_started_at, current.provider_hold, current.quote_json);
     if (!saved.changes) { logger.warn(`视频原任务状态已变化，保留提交输入 ${task.id}`); return; }
     await clearPayload(task);
+    if (transportCode) return { code: transportCode, paidStartedAt: current.paid_started_at, observedAt: observation.receivedAt };
   }
 }
 
@@ -272,7 +298,8 @@ export function runVideoQueueTick(): Promise<void> {
         if (database.prepare("UPDATE canvas_tasks SET status='failed',provider_status='failed',error='当前账号已停止接收新任务，未提交生成；原任务账号保持' WHERE id=? AND status='queued'").run(task.id).changes) await clearPayload(task);
         continue;
       }
-      const accounts = accountPool.list().filter(account => newAccountAllowed(account.id) && account.enabled && accountSupportsModel(account.name, task.model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()) && (!task.requested_account_id || account.id === task.requested_account_id));
+      const allowed = task.requested_account_id ? newAccountAllowed : newVideoAccountAllowed;
+      const accounts = accountPool.list().filter(account => allowed(account.id) && account.enabled && accountSupportsModel(account.name, task.model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()) && (!task.requested_account_id || account.id === task.requested_account_id));
       if (accounts.length && accounts.every(account => !account.status.error && Date.now() - Date.parse(account.status.checkedAt || "") < 10_000 && Number.isFinite(account.status.totalCredit) && (spendableJimengCredits(account.id, account.status.totalCredit) ?? 0) < 5)) {
         if (database.prepare("UPDATE canvas_tasks SET status='failed', provider_status='failed', error=? WHERE id=? AND status='queued'").run("即梦候选账号已确认低于最低 5 积分，未提交生成；原任务与预留保持", task.id).changes) await clearPayload(task);
         continue;
@@ -355,6 +382,35 @@ export async function createTask(owner: number, authorization: string, body: unk
   return { status: 202, body: publicTask(get(input.id)!) };
 }
 
+export async function queryOfficialImageExport(owner: number, id: string, accountId?: string) {
+  const task = get(id);
+  if (!task || task.owner !== owner || task.kind !== "image" || accountId && accountId !== task.account_id) return { status: 404, body: { error: "图片任务不存在" } };
+  if (task.status !== "succeeded" || !task.result || !task.account_id || !task.history_id) return { status: 409, body: { error: "原图片任务尚未完成" } };
+  const unavailable = { status: 200, body: { id, accountId: task.account_id, available: false } };
+  const original = JSON.parse(task.result);
+  if (!Array.isArray(original) || original.length !== 1 || typeof original[0]?.url !== "string") return unavailable;
+  const read = officialAssetReader(readAccountSessionById(task.account_id));
+  if (!await officialImageExportEnabled(read)) return unavailable;
+  const history = taskHistory(await read("/mweb/v1/get_history_by_ids", { history_ids: [task.history_id],
+    image_info: { width: 4096, height: 4096, format: "webp" } }), task.history_id);
+  const submitId = imagePayment(task)?.submitId, actual = history?.task?.submit_id || history?.submit_id;
+  const status = Number(history?.status ?? history?.task?.status);
+  if (!history || [30, 40].includes(status)
+    || (history.history_record_id && String(history.history_record_id) !== task.history_id)
+    || submitId && String(actual) !== submitId
+    || history.item_list?.length !== 1 || !history.item_list[0]?.image) return unavailable;
+  // Image conversations can remain open after their one requested image is durable.
+  if (![21, 50].includes(status)) {
+    const source = history.item_list[0].image.large_images?.[0]?.image_url;
+    if (typeof source !== "string" || new URL(source).pathname !== new URL(original[0].url).pathname) return unavailable;
+  }
+  const data = await officialImageItems(read, [originalImageIdentity(history.item_list[0])]);
+  const current = get(id);
+  if (!data || current?.owner !== owner || current?.status !== "succeeded" || current.account_id !== task.account_id
+    || current.history_id !== task.history_id || current.result !== task.result) return unavailable;
+  return { status: 200, body: { id, accountId: task.account_id, available: true, data } };
+}
+
 export async function queryOfficialVideoExport(owner: number, id: string) {
   const task = get(id);
   if (!task || task.owner !== owner || task.kind !== "video") return { status: 404, body: { error: "视频任务不存在" } };
@@ -363,9 +419,10 @@ export async function queryOfficialVideoExport(owner: number, id: string) {
   }
   const unavailable = { status: 200, body: { id, accountId: task.account_id, available: false } };
   const token = readAccountSessionById(task.account_id);
-  const officialRead = officialAssetReader(token);
+  const officialRead = officialAssetReader(token, 24_000);
   const settings = await officialRead("/mweb/v1/get_settings", {});
-  if (settings.user_custom_settings?.close_watermark !== true) return unavailable;
+  if (settings?.user_custom_settings?.close_watermark === false) return { ...unavailable, body: { ...unavailable.body, reason: "disabled" as const } };
+  if (settings?.user_custom_settings?.close_watermark !== true) return unavailable;
 
   const history = taskHistory(await officialRead("/mweb/v1/get_history_by_ids", { history_ids: [task.history_id] }), task.history_id);
   const items = history?.item_list, itemId = items?.[0]?.common_attr?.id;
@@ -508,6 +565,30 @@ export async function interruptTask(owner: number, id: string, body: unknown = {
   }
   task = get(id)!;
   return { status: 200, body: interruptionSnapshot(task) };
+}
+
+/** Cancel only a matching video whose paid send has not begun. The durable change precedes any abort. */
+export async function cancelUnsubmittedVideoTask(owner: number, id: string) {
+  if (!/^[A-Za-z0-9_-]{16,100}$/.test(id)) return { status: 400, body: { error: "任务 ID 无效" } };
+  const outcome = database.transaction(() => {
+    const task = get(id);
+    if (!task || task.owner !== owner || task.kind !== "video") return { status: 404, body: { error: "原视频任务不存在" } };
+    if (task.paid_started_at || task.history_id || task.result) return { status: 200, body: interruptionSnapshot(task) };
+    if (["canceled", "failed"].includes(task.status) && !task.provider_hold) return { status: 200, body: interruptionSnapshot(task) };
+    if (task.status === "canceled" && task.provider_status === "preparing" && videoDispatches.has(id)) return { task };
+    const preparing = task.status === "preparing" && videoDispatches.has(id);
+    const queued = task.status === "queued" && !task.account_id && !task.provider_hold;
+    if (!queued && !preparing) return { status: 409, body: { error: "原视频状态仍在变化，请刷新后核对" } };
+    const changed = database.prepare("UPDATE canvas_tasks SET status='canceled', provider_status=?, error=? WHERE id=? AND owner=? AND status=? AND paid_started_at=0 AND history_id='' AND result=''")
+      .run(preparing ? "preparing" : "canceled", preparing ? "已强制中断素材准备，等待原请求退出；尚未提交生成" : "已取消未提交的视频任务", id, owner, task.status);
+    return changed.changes ? { task } : { status: 409, body: { error: "原视频状态已变化，请刷新后核对" } };
+  }).immediate();
+  if (!outcome.task) return outcome;
+  if (outcome.task.status === "queued") {
+    await clearPayload(outcome.task);
+    void runVideoQueueTick().catch(() => undefined);
+  }
+  return interruptTask(owner, id);
 }
 
 export function cancelTask(owner: number, id: string) {

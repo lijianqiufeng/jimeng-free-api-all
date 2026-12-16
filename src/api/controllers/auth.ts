@@ -1,6 +1,6 @@
 import _ from "lodash";
 import { jimengCreditFloor, spendableJimengCredits } from "@/lib/credit-floor.ts";
-import { accountPriority, assertNewAccountAllowed, newAccountAllowed } from "@/lib/account-priority.ts";
+import { accountPriority, assertNewAccountAllowed, newAccountAllowed, newVideoAccountAllowed } from "@/lib/account-priority.ts";
 import { createHash } from "node:crypto";
 
 import { tokenSplit } from "@/api/controllers/core.ts";
@@ -44,7 +44,7 @@ export function refreshVideoAccountBalances(model: string) {
   if (videoBalanceRefresh) return videoBalanceRefresh;
   if (Date.now() < videoBalanceRefreshAt) return Promise.resolve();
   videoBalanceRefreshAt = Date.now() + 5000;
-  videoBalanceRefresh = Promise.allSettled(accountPool.list().filter(account => newAccountAllowed(account.id) && account.enabled && accountSupportsModel(account.name, model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now())).map(account => accountPool.refreshStatus(account.id))).then(() => undefined).finally(() => { videoBalanceRefresh = undefined; });
+  videoBalanceRefresh = Promise.allSettled(accountPool.list().filter(account => newVideoAccountAllowed(account.id) && account.enabled && accountSupportsModel(account.name, model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now())).map(account => accountPool.refreshStatus(account.id))).then(() => undefined).finally(() => { videoBalanceRefresh = undefined; });
   return videoBalanceRefresh;
 }
 
@@ -86,7 +86,8 @@ export async function resolveAuthorization(authorization: string, requestedAccou
     if (model && requestedAccountId) assertNewAccountAllowed(requestedAccountId, paid);
     const eligibleIds = !video && isPremiumFreeImageModel(model) ? await freeImageAccountIds(model, resolution, requestedAccountId) : undefined;
     if (!requestedAccountId && paid) {
-      const available = accountPool.list().filter((a) => newAccountAllowed(a.id) && a.enabled && accountSupportsModel(a.name, model, video) && (!a.cooldownUntil || Date.parse(a.cooldownUntil) <= Date.now()));
+      const allowed = video ? newVideoAccountAllowed : newAccountAllowed;
+      const available = accountPool.list().filter((a) => allowed(a.id) && a.enabled && accountSupportsModel(a.name, model, video) && (!a.cooldownUntil || Date.parse(a.cooldownUntil) <= Date.now()));
       if (video || !available.some((a) => (spendableJimengCredits(a.id, a.status.totalCredit) ?? 0) >= MIN_PAID_CREDIT)) {
         await Promise.allSettled(available.map((a) => accountPool.refreshStatus(a.id)));
       }

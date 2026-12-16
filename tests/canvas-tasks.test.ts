@@ -81,7 +81,7 @@ test("official export reads only the completed task's original account and item"
   };
   try {
     assert.equal((await queryOfficialVideoExport(owner + 1,id)).status,404);
-    assert.deepEqual((await queryOfficialVideoExport(owner,id)).body,{id,accountId:boundAccount.id,available:false});
+    assert.deepEqual((await queryOfficialVideoExport(owner,id)).body,{id,accountId:boundAccount.id,available:false,reason:"disabled"});
     assert.deepEqual(paths,["/mweb/v1/get_settings"]);
     optedIn = true;
     assert.deepEqual((await queryOfficialVideoExport(owner,id)).body,{id,accountId:boundAccount.id,available:true,url});

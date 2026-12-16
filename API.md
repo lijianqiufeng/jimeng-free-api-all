@@ -4,19 +4,11 @@
 
 ---
 
-## 画布四视频模型异步任务（未部署）
+## 画布四视频模型异步任务
 
-当前仅本地实现与离线测试通过；用户取消真实生成和本轮部署。下列能力不能据此标为实际出片验证通过。
+本节记录最初接入时的接口约定。原阶段仅做离线验证。当前状态见[项目状态](docs/PROJECT-STATUS.md)，账号选择与队列以[托管视频队列](docs/VIDEO-QUEUE.md)为准。
 
 使用管理端 `jm_` API Key 调用 `POST /v1/tasks`、`GET /v1/tasks/:id`、`DELETE /v1/tasks/:id`。任务 ID 须在首次 POST 前保存；相同 ID 与参数返回原任务，不重复生成，不同归属或参数冲突返回 409。账号池凭据和上游历史 ID 由服务端保存，不返回客户端。
-
-### 已完成视频的官方导出
-
-`GET /v1/tasks/:id/official-export` 使用该任务原有的 `jm_` API Key。CPA 沿任务绑定的即梦账号和作品编号查询，并使用该账号已经保存的官方导出去标识设置。
-
-返回 `available: true` 时，`id` 和 `accountId` 用于核对原任务，`url` 是即梦返回的导出地址。返回 `available: false` 时，调用方可继续使用原任务结果地址。任务尚未完成时返回 409，导出暂时受阻时返回 503。
-
-画布回存官方导出件时另外保存原片。该接口只查询已有成果，原任务状态及原成果地址按原流程保留。
 
 | model | resolution | duration | 图片 / 视频 / 音频 / 合计 |
 | --- | --- | --- | --- |
@@ -460,10 +452,10 @@ curl -X POST http://localhost:8000/token/points \
 
 **固定行为**（调用方不能覆盖）：
 
-- 8K 提示词固定为 `帮我8k高清放大`，4K 提示词固定为 `帮我4k高清放大`，均使用自动 Agent 模式；请求体不要传 `prompt`。
+- 8K 和 4K 的基础提示词分别为「帮我8k高清放大」和「帮我4k高清放大」。显式传入 `detailStrength` 时，服务端在基础提示词后追加该值。不能自定义 `prompt`。
 - 每个任务 ID 只向即梦发送一次付费会话 POST；失败后**不**自动重提、**不**换账号、**不**降级到 4K `super_resolution`。
-- 上游明确返回失败时立即收口。付费会话 20 分钟内若始终没有任务编号、历史编号或结果，任务超时失败；已获得编号的任务继续按 60 分钟总上限等待。超时与 `DELETE` 只停止本服务等待，不保证即梦已接收的任务会被撤销或不扣积分。
-- 成功标准是即梦返回结果图地址；上游分辨率标签可能缺失，实际像素需检查下载图。单次真实验收得到 4K 4466×2160、8K 8192×8192 的 PNG，不能据此保证每张图尺寸相同。
+- 自动等待上限为 10 分钟。明确失败按原原因结束。超时、断流或停止等待都不能据此推断上游已取消、免费或失败。
+- 高清工具仅返回文字资源名时，按同一会话、原图、高清操作、分辨率和唯一作品定位，再独立核对生成历史。聊天完成或预览图不能单独判定成功。
 - `providerLabel` / `creditsUsed` 仅在上游明确给出时填写，不按模型名、提示词或余额差猜测。
 
 #### 创建任务 `POST /v1/upscale/tasks`
@@ -474,7 +466,8 @@ curl -X POST http://localhost:8000/token/points \
 |---|---|---|---|
 | `id` | string | 是 | 调用方生成的稳定任务 ID：16–100 位字母、数字、下划线或连字符 |
 | `image` | string | 是 | 单张图片 data URL：`data:image/png;base64,...`、`image/jpeg` 或 `image/webp`；解码后 ≤25MB |
-| `resolution` | `"4k"` 或 `"8k"` | 否 | Agent 放大模式；省略时为 `"8k"`。同 ID 重发时模式必须一致 |
+| `resolution` | `"4k"` 或 `"8k"` | 否 | 默认 8K。同一编号的请求模式须保持一致 |
+| `detailStrength` | 整数 | 否 | 0 到 100。未填时不追加程度，重用原编号时保持原值或原缺省状态 |
 
 不接受服务端文件路径、`file:` URL、HTTP(S) URL，也不接受 multipart 文件上传。
 
@@ -510,13 +503,11 @@ curl -X POST http://localhost:8000/v1/upscale/tasks \
 }
 ```
 
-对外 `status` 可能为 `running`、`succeeded`、`failed`、`canceled`（内部 `submitting` 对外也显示为 `running`）。请用 `GET` 轮询直到终态。
-
-付费 POST 超时或响应不确定时，任务进入 `failed`，错误文案为：
-
-`提交结果未确认；为避免重复扣积分未自动重提`
+对外状态为 `running`、`succeeded`、`failed`、`canceled`。内部 `submitting` 对外显示为 `running`。付费请求断线且受理不明时保留原编号，不能再创建一次。超时后可能仍为 `running` 并附带等待超时提示，此时停止自动等待，按需找回原结果。
 
 #### 查询任务 `GET /v1/upscale/tasks/:id`
+
+找回已超时的原任务使用 `GET /v1/upscale/tasks/:id?refresh=1`，携带原管理 Key 和原 `X-Jimeng-Account-Id`。这条请求可能更新原任务的状态并保存回执。它不会再次提交生成。缺少绑定或归属冲突时不能换号重试。详见[原结果找回](docs/HD-RECOVERY-20261216.md)。
 
 ```bash
 curl http://localhost:8000/v1/upscale/tasks/upscale_task_demo_01 \
@@ -542,14 +533,6 @@ curl http://localhost:8000/v1/upscale/tasks/upscale_task_demo_01 \
 - 上游未明确返回标签时，`providerLabel` 为 `null`；未明确返回积分时，响应中不出现 `creditsUsed`。两者相互独立。
 - 任务不属于当前 Key、或不存在：`404` `{ "error": "任务不存在" }`。
 - `GET` 不会发起付费会话 POST。
-
-##### 查询已完成图片的官方导出版本
-
-4K 和 8K 共用此查询。调用方携带原任务的管理端 API Key，并在 `X-Jimeng-Account-Id` 请求头中传入创建时绑定的账号 ID。CPA 核对原任务、账号、历史和作品 ID，再按该账号的官方导出设置读取原尺寸图片。
-
-当响应同时包含 `status: "succeeded"` 和 `officialExport: true` 时，可从 `data[0].url` 下载官方导出件。该字段只在取到官方文件时出现。已完成任务遇到导出不可用或规格不符时，仍返回原先保存的结果地址。查询不新建任务。读取期间任务绑定发生变化会返回 HTTP 409。
-
-2026 年 11 月 18 日，用同一条已完成的 8K 任务核对了 5474 × 8192 的图片。返回文件与官网手动下载件的 38,047,011 个字节完全一致，原任务记录保持完整。
 
 #### 停止等待 `DELETE /v1/upscale/tasks/:id`
 
@@ -707,4 +690,4 @@ print(resp.choices[0].message.content)
 
 ### 高级账号与 5.0 Pro
 
-账号池名称以 `_高级` 结尾（忽略末尾空格）的账号不参与 `jimeng-image-5.0-pro` / `high_aes_general_v50p_large` 新任务分配。自动轮转会跳过，显式指定会返回明确错误；新建或改名后立即生效。没有合格普通账号时不会回退消耗高级账号。Lite、4.7、4K/8K 高清和视频仍按原规则选择，已有任务继续使用原账号查询。API Key 数量无需与账号数量对应。
+5.0 Pro 不按账号名称后缀排除高级账号，仍要满足可用余额和账号策略。5.0 Lite 与 4.6 只使用启用且未冷却的 `_高级` 或 `_超级` 账号，并按请求分辨率核对免费及高速权益。缺少权益时停止本次请求。新视频按[托管视频队列](docs/VIDEO-QUEUE.md)选择账号，已有任务仍沿用原账号。

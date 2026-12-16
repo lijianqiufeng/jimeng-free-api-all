@@ -3,10 +3,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, link, unlink } from "node:fs/promises";
 import path from "node:path";
 import { database } from "@/lib/database.ts";
-import { encrypt, decrypt, getAccount } from "@/lib/account-pool.ts";
+import { encrypt, decrypt, getAccount, readAccountSessionById } from "@/lib/account-pool.ts";
 import { resolveAuthorization, markCredentialFailure } from "./auth.ts";
 import { request, uploadFile, withVideoRequestSignal, videoSubmissionReceipt } from "./core.ts";
-import { buildOutpaintRequest, outpaintHistoryResult, outpaintRequestParams, outpaintTaskInput, readOutpaintWorkspace, refreshOutpaintResults, type OutpaintInput } from "./outpaint-protocol.ts";
+import { buildOutpaintRequest, outpaintHistoryResult, outpaintRequestParams, outpaintTaskInput, readOutpaintWorkspace, refreshOutpaintResults, type OutpaintInput, type OutpaintResult } from "./outpaint-protocol.ts";
+import { officialAssetReader, officialImageExportEnabled, officialImageItems } from "./official-image-export.ts";
 import { readOutpaintBilling, type OutpaintBilling } from "./outpaint-billing.ts";
 
 const UNCONFIRMED = "即梦原生扩图提交回执未确认，保留原编号和账号，未自动重新提交";
@@ -155,6 +156,26 @@ export async function createOutpaintTask(owner: number, authorization: string, b
   runQueue();
   return { status: 202, body: publicTask(get(id)!) };
   } finally { registrations--; }
+}
+
+export async function queryOfficialOutpaintExport(owner: number, id: string, accountId?: string) {
+  const task = get(id);
+  if (!task || task.owner !== owner || accountId && accountId !== task.account_id) return { status: 404, body: { error: NOT_FOUND } };
+  if (task.status !== "succeeded" || !task.result || !task.account_id || !task.history_id || !task.submit_id) return { status: 409, body: { error: "原扩图任务尚未完成" } };
+  const unavailable = { status: 200, body: { id, accountId: task.account_id, available: false } };
+  const original = JSON.parse(task.result) as OutpaintResult[];
+  if (!Array.isArray(original) || !original.length || original.length > 4
+    || original.some((image, index) => image.index !== index || !image.itemId)) return unavailable;
+  const read = officialAssetReader(readAccountSessionById(task.account_id));
+  if (!await officialImageExportEnabled(read)) return unavailable;
+  const data = await officialImageItems(read, original);
+  const current = get(id);
+  if (!data || current?.owner !== owner || current?.status !== "succeeded" || current.account_id !== task.account_id
+    || current.history_id !== task.history_id || current.submit_id !== task.submit_id || !current.result) return unavailable;
+  const latest = JSON.parse(current.result) as OutpaintResult[];
+  if (latest.length !== original.length || latest.some((image, index) => image.index !== index || image.itemId !== original[index].itemId
+    || image.width !== original[index].width || image.height !== original[index].height)) return unavailable;
+  return { status: 200, body: { id, accountId: task.account_id, available: true, data } };
 }
 
 export async function queryOutpaintTask(owner: number, id: string, requestedAccountId?: string) {

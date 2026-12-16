@@ -1,0 +1,54 @@
+{
+  "asset_list": [
+    {
+      "agent_conversation_session": {
+        "conversation_session": {
+          "conversation_id": "original-hd-conversation",
+          "mapping": {
+            "original-user-message": {
+              "id": "original-user-message",
+              "author": {
+                "role": "user"
+              },
+              "content": {
+                "content_parts": [
+                  {
+                    "file": {
+                      "uri": "fixture-source-uri"
+                    }
+                  }
+                ]
+              }
+            },
+            "original-tool-call": {
+              "id": "original-tool-call",
+              "author": {
+                "role": "assistant"
+              },
+              "metadata": {
+                "parent_message_id": "original-user-message"
+              }
+            },
+            "original-tool-result": {
+              "id": "original-tool-result",
+              "author": {
+                "role": "tool",
+                "name": "dreamina_image_super_resolution"
+              },
+              "metadata": {
+                "parent_message_id": "original-tool-call"
+              },
+              "content": {
+                "content_parts": [
+                  {
+                    "text": "{\"data\":\"{\\\"data\\\":{\\\"submit_id\\\":\\\"confirmed-generation-id\\\",\\\"history_id\\\":\\\"confirmed-history-id\\\",\\\"submit_info\\\":{\\\"code\\\":0},\\\"commerce_info\\\":{\\\"credit_count\\\":4}}}\"}"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

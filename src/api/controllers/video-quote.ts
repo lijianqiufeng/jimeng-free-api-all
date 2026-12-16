@@ -1,5 +1,5 @@
 import accountPool, { accountSupportsModel, accountTier, MIN_PAID_CREDIT, readAccountSessionById } from "@/lib/account-pool.ts";
-import { newAccountAllowed } from "@/lib/account-priority.ts";
+import { newAccountAllowed, newVideoAccountAllowed } from "@/lib/account-priority.ts";
 import db from "@/lib/database.ts";
 import { request, tokenSplit } from "./core.ts";
 import { fetchVideoModelConfigs, getStaticModelReqKey } from "./models.ts";
@@ -17,14 +17,16 @@ export function videoQuoteInput(input: any): QuoteInput {
   return { model, resolution: input.resolution, duration, hasVideo, referenceVideoSeconds, ...(upgrade ? { operation: "generate-from-draft" as const } : {}) };
 }
 
-async function readSnapshots() {
-  const accounts = accountPool.list().filter(account => newAccountAllowed(account.id) && account.enabled && accountSupportsModel(account.name, "", true) && (account.status.totalCredit ?? 0) >= MIN_PAID_CREDIT && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()));
+async function readSnapshots(boundUpgrade = false) {
+  const allowed = boundUpgrade ? newAccountAllowed : newVideoAccountAllowed;
+  const accounts = accountPool.list().filter(account => allowed(account.id) && account.enabled && accountSupportsModel(account.name, "", true) && (account.status.totalCredit ?? 0) >= MIN_PAID_CREDIT && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()));
   if (!accounts.length) throw Error("没有可读取视频报价的超级账号");
   const key = JSON.stringify(accounts.map(account => [account.id, account.name]).sort(([left], [right]) => left.localeCompare(right)));
   if (cache?.key === key && cache.expires > Date.now()) return cache.value;
   const value: Promise<Snapshot[]> = Promise.allSettled(accounts.map(async account => {
     // No account selection, lease, task admission, balance refresh or usage reporting.
     const token = readAccountSessionById(account.id), models = await fetchVideoModelConfigs(token, true);
+    if (!allowed(account.id)) throw Error("当前账号已停止接受新视频");
     const benefits = new Set<string>();
     for (const model of models) for (const resolution of model.supportedResolutions) for (const hasVideo of [false, true]) {
       const benefit = seedanceVideoBenefit(model.id, resolution, hasVideo, model.raw);
@@ -106,7 +108,7 @@ export async function quoteVideo(authorization: string, rawInput: any) {
   const input = videoQuoteInput(rawInput), base = { ...input, unit: "jimeng-credit", audioMode: "model-default", basis: "credit-strategy", accountPolicy: "super-only", ...(isLongVideo(input.model) ? { mode: "long" as const, longVideoPolicy: "official-long-video-v1" } : {}) };
   try {
     if (input.hasVideo && input.referenceVideoSeconds <= 0) throw Error("参考视频时长未确认");
-    const snapshots = await readSnapshots();
+    const snapshots = await readSnapshots(input.operation === "generate-from-draft");
     const eligible = isLongVideo(input.model) ? snapshots.filter(snapshot => snapshot.models.some(model => model.id === input.model && model.mode === "long" && model.supportedDurations?.includes(input.duration))) : snapshots;
     if (!eligible.length) throw Error("当前账号未开放所选超长视频参数");
     const prices = eligible.flatMap(snapshot => {

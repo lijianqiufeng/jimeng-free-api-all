@@ -6,10 +6,13 @@ import { request, uploadFile } from "./core.ts";
 import {
   buildAgentConversation,
   createAgentObservation,
-  feedAgentSse,
+  applySseEvent,
+  findAgentUpscaleAsset,
+  confirmAgentUpscaleAsset,
   findHistoryRecord,
   mergeAgentHistory,
   mergeAgentSession,
+  repairAgentUpscaleReceipt,
   usableAgentId,
   type AgentAttachment,
   type AgentHistoryResult,
@@ -201,6 +204,8 @@ export async function startAgentConversation(
   detailStrength?: number,
 ): Promise<{ stream: NodeJS.ReadableStream; observation: AgentObservation }> {
   const observation = createAgentObservation(conversationId);
+  const messageId = util.uuid();
+  observation.requestMessageId = messageId;
   const stream = await requestAgentStream("/mweb/v1/creation_agent/v2/conversation", token, {
     params: {
       region: "cn",
@@ -210,7 +215,7 @@ export async function startAgentConversation(
     data: buildAgentConversation({
       workspaceId,
       conversationId,
-      messageId: util.uuid(),
+      messageId,
       fileId: util.uuid(),
       createdAt: Date.now(),
       attachment,
@@ -233,22 +238,33 @@ export async function subscribeAgentWorkspace(
   await consumeAgentStream(stream, observation, deadline, { matchConversation: true });
 }
 
-export async function queryAgentHistory(token: string, observation: AgentObservation, signal?: AbortSignal, workspaceId?: string): Promise<AgentHistoryResult> {
-  if (!observation.historyId) return { status: "running" };
-  const historyId = observation.historyId;
-  const read = (id: string) => request("post", "/mweb/v1/get_history_by_ids", token, {
-    data: { history_ids: [id] },
+function readAgentHistory(token: string, historyId: string, signal?: AbortSignal) {
+  return request("post", "/mweb/v1/get_history_by_ids", token, {
+    data: { history_ids: [historyId] },
     timeout: 15_000,
     signal,
   });
-  const history = await read(historyId);
-  if (findHistoryRecord(history, observation.submitId, historyId) || !workspaceId || !observation.conversationId || signal?.aborted) {
-    return mergeAgentHistory(observation, history);
+}
+
+export async function queryAgentHistory(token: string, observation: AgentObservation, signal?: AbortSignal, workspaceId?: string, sourceUri = "", resolution?: AgentUpscaleResolution, expired = false): Promise<AgentHistoryResult> {
+  if (!observation.historyId) return { status: "running" };
+  const historyId = observation.historyId;
+  const history = await readAgentHistory(token, historyId, signal);
+  if (signal?.aborted) return { status: "running" };
+  const record = findHistoryRecord(history, observation.submitId, historyId);
+  const chatOnly = record?.generate_type === 36;
+  if ((record && !chatOnly) || !workspaceId || !observation.conversationId) return mergeAgentHistory(observation, history);
+  // Chat images are not deliverables, even if a future response includes an input thumbnail.
+  const repaired = chatOnly && resolution && sourceUri
+    ? await recoverCompletedAsset(token, workspaceId, observation, sourceUri, resolution, signal, expired ? 3 : 1)
+    : await recoverAgentSession(token, workspaceId, observation, signal, sourceUri, resolution, expired);
+  if (signal?.aborted) return { status: "running" };
+  if (repaired?.historyId && repaired.urls.length) {
+    Object.assign(observation, repaired);
+    return { status: "succeeded", historyId: repaired.historyId, urls: repaired.urls, providerLabel: repaired.providerLabel, creditsUsed: observation.creditsUsed };
   }
-  // Repair only from this original conversation's tool receipt; never resubmit.
-  await recoverAgentSession(token, workspaceId, observation, signal);
   if (!signal?.aborted && observation.historyId && observation.historyId !== historyId) {
-    return mergeAgentHistory(observation, await read(observation.historyId));
+    return mergeAgentHistory(observation, await readAgentHistory(token, observation.historyId, signal));
   }
   return mergeAgentHistory(observation, history);
 }
@@ -260,25 +276,21 @@ export async function consumeAgentStream(
   options: { matchConversation?: boolean } = {},
 ): Promise<void> {
   if (Date.now() >= deadline) return;
-  const feeder = options.matchConversation
-    ? createParser((event: ParseEvent) => {
-      if (event.type !== "event") return;
-      if (!eventMatchesConversation(event.data, observation)) return;
-      const lines = [];
-      if (event.event) lines.push(`event: ${event.event}`);
-      lines.push(`data: ${event.data}`, "");
-      feedAgentSse(observation, `${lines.join("\n")}\n`);
-    })
-    : undefined;
-
   let timedOut = false;
   let bytes = 0;
   let lines = 0;
   let events = 0;
-  const digest = createParser((event: ParseEvent) => {
-    if (event.type !== "event" || events >= 12) return;
-    events += 1;
-    logger.info(`agent-sse ${summarizeSse(event)}`);
+  let lastSummary = "";
+  // Each stream owns its partial lines. Only complete, matched events share state.
+  const parser = createParser((event: ParseEvent) => {
+    if (event.type !== "event") return;
+    if (options.matchConversation && !eventMatchesConversation(event.data, observation)) return;
+    if (events++ < 12) {
+      const summary = summarizeSse(event);
+      if (summary !== lastSummary) logger.info(`agent-sse ${summary}`);
+      lastSummary = summary;
+    }
+    applySseEvent(observation, event);
   });
   const decoder = new TextDecoder();
   const timer = setTimeout(() => {
@@ -293,9 +305,7 @@ export async function consumeAgentStream(
     if (!text) return;
     bytes += text.length;
     lines += text.split("\n").length - 1;
-    digest.feed(text);
-    if (feeder) feeder.feed(text);
-    else feedAgentSse(observation, text);
+    parser.feed(text);
   };
   const pulse = setInterval(() => {
     logger.info(`agent-sse pulse bytes=${bytes} lines=${lines} events=${events} complete=${observation.complete ? 1 : 0} submit=${observation.submitId ? 1 : 0} history=${observation.historyId ? 1 : 0} failed=${observation.failed ? 1 : 0}`);
@@ -329,7 +339,7 @@ function summarizeSse(event: ParseEvent): string {
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      keys = Object.keys(parsed).slice(0, 8).join("/") || "empty";
+      keys = String(Object.keys(parsed).length);
       if (typeof parsed.type === "string" && /^[a-z0-9_]{1,40}$/i.test(parsed.type)) type = parsed.type;
       const call = Array.isArray(parsed.tool_calls) ? asRecord(parsed.tool_calls[0]) : undefined;
       const func = asRecord(call?.func) || asRecord(parsed.func);
@@ -342,7 +352,8 @@ function summarizeSse(event: ParseEvent): string {
   const submit = /"submit_id"\s*:/.test(data) ? 1 : 0;
   const history = /"history_(?:record_)?id"\s*:/.test(data) ? 1 : 0;
   const url = /https?:\/\//.test(data) ? 1 : 0;
-  return `event=${event.event || "-"} type=${type} keys=${keys} tool=${tool} submit=${submit} history=${history} url=${url} bytes=${data.length}`;
+  const kind = /^(message|system|error|stream_complete)$/.test(event.event || "") ? event.event : "other";
+  return `event=${kind} type=${type} keys=${keys} tool=${tool} submit=${submit} history=${history} url=${url} bytes=${data.length}`;
 }
 
 function requireStreamOk(response: { status: number; statusText: string; data: NodeJS.ReadableStream }): NodeJS.ReadableStream {
@@ -385,7 +396,51 @@ function eventMatchesConversation(data: string, observation: AgentObservation): 
   return ids.size === 1 && ids.has(observation.conversationId);
 }
 
-export async function recoverAgentSession(token: string, workspaceId: string, observation: AgentObservation, signal?: AbortSignal): Promise<void> {
+// The workbench chat can now contain only a textual resource name. The same
+// workspace's completed-image view exposes the task and generated item together.
+async function recoverCompletedAsset(
+  token: string, workspaceId: string, state: AgentObservation, sourceUri: string,
+  resolution: AgentUpscaleResolution, signal: AbortSignal | undefined, pages: number,
+) {
+  let offset = 0;
+  for (let page = 0; page < pages && !signal?.aborted; page++) {
+    const result = await request("post", "/mweb/v1/get_asset_list", token, {
+      params: { web_version: "7.5.0", da_version: "3.3.40", aigc_features: "app_lip_sync" },
+      timeout: 8_000, signal,
+      data: {
+        workspace_id: workspaceId, offset, count: 30, asset_type_list: [1, 10], direction: 1,
+        mode: "workbench", by_local_item: true, channel: "asset_page",
+        extra_info: JSON.stringify({ dreamina_agent_opt_mode: true }),
+        option: { order_by: 0, only_favorited: false, end_time_stamp: 0, with_task_status: [50, 21] },
+      },
+    });
+    if (signal?.aborted) return;
+    const asset = findAgentUpscaleAsset(result, state, sourceUri, resolution, workspaceId);
+    if (asset) {
+      const history = await readAgentHistory(token, asset.historyId, signal);
+      if (signal?.aborted) return;
+      return confirmAgentUpscaleAsset(asset, history, state, sourceUri, resolution, workspaceId);
+    }
+    // An ambiguous entry must not be replaced by an older lookalike.
+    if (!Array.isArray(result?.asset_list) || result.asset_list.some((item: any) => item?.agent_conversation_session?.conversation_session?.conversation_id === state.conversationId)) return;
+    const next = Number(result?.next_offset);
+    if (!result?.has_more || !Number.isSafeInteger(next) || next <= offset) return;
+    offset = next;
+  }
+}
+
+export async function recoverAgentSession(token: string, workspaceId: string, observation: AgentObservation, signal?: AbortSignal, sourceUri = "", resolution?: AgentUpscaleResolution, expired = false): Promise<AgentObservation | undefined> {
+  if (signal?.aborted || !usableWorkspaceId(workspaceId) || !usableAgentId(observation.conversationId) || observation.complete || observation.failed) return;
+  // No submit ID is normal for newer chats. Try the scoped image view first;
+  // still support the older JSON tool receipt when there is no finished asset.
+  const lookup = () => sourceUri && resolution
+    ? recoverCompletedAsset(token, workspaceId, observation, sourceUri, resolution, signal, expired ? 3 : 1)
+    : undefined;
+  const checkedImages = !observation.submitId;
+  if (checkedImages) {
+    const completed = await lookup();
+    if (completed || signal?.aborted) return completed;
+  }
   const assets = await request("post", "/mweb/v1/get_asset_list", token, {
     timeout: 15_000,
     signal,
@@ -396,7 +451,20 @@ export async function recoverAgentSession(token: string, workspaceId: string, ob
       option: { order_by: 0, only_favorited: false, end_time_stamp: 0, hide_story_agent_result: true },
     },
   });
-  if (!signal?.aborted) mergeAgentSession(observation, assets);
+  if (signal?.aborted) return;
+  mergeAgentSession(observation, assets);
+  const repaired = repairAgentUpscaleReceipt(observation, assets, sourceUri);
+  if (!repaired?.submitId || !repaired.historyId) {
+    if (checkedImages || !sourceUri || !resolution || observation.failed || observation.complete) return;
+    if (observation.submitId && observation.historyId && !expired) return;
+    return lookup();
+  }
+  const history = await readAgentHistory(token, repaired.historyId, signal);
+  if (signal?.aborted) return;
+  const record = findHistoryRecord(history, repaired.submitId, repaired.historyId);
+  if (usableAgentId(record?.task?.submit_id) !== repaired.submitId
+    || (usableAgentId(record?.history_record_id) || usableAgentId(record?.id)) !== repaired.historyId) return;
+  if (mergeAgentHistory(repaired, history).status === "succeeded") return repaired;
 }
 
 function destroyStream(stream: NodeJS.ReadableStream): void {

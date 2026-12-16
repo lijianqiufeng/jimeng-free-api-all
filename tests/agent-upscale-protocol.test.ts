@@ -7,8 +7,11 @@ import {
   buildAgentConversation,
   createAgentObservation,
   feedAgentSse,
+  findAgentUpscaleAsset,
+  confirmAgentUpscaleAsset,
   mergeAgentHistory,
   mergeAgentSession,
+  repairAgentUpscaleReceipt,
   usableAgentId,
 } from "@/api/controllers/agent-upscale-protocol.ts";
 
@@ -228,4 +231,136 @@ test("image moderation reason is retained for the exact failed upscale history",
   const state = createAgentObservation("ours"); state.historyId = "h";
   const result = mergeAgentHistory(state, { h: { history_record_id: "h", status: 30, fail_code: "2039" } });
   assert.deepEqual(result, { status: "failed", error: "你上传的图片不符合平台规则，请修改后重试" });
+});
+
+test("SSE ignores the outgoing user message ID but accepts the genuine upscale receipt", () => {
+  const state = createAgentObservation("original-hd-conversation");
+  state.requestMessageId = "original-user-message";
+  const feed = (data: object) => feedAgentSse(state, `event: message\ndata: ${JSON.stringify(data)}\n\n`);
+  feed({ conversation_id: state.conversationId, data: { submit_id: state.requestMessageId } });
+  assert.equal(state.submitId, undefined);
+  feed({ conversation_id: state.conversationId, data: { submit_id: "confirmed-generation-id", history_id: "confirmed-history-id" } });
+  assert.equal(state.submitId, "confirmed-generation-id");
+  assert.equal(state.historyId, "confirmed-history-id");
+});
+
+test("legacy message ID needs the original source and a unique descendant tool receipt", () => {
+  const state = createAgentObservation("original-hd-conversation");
+  state.submitId = "original-user-message";
+  const load = () => JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-message-id-receipt.json", "utf8"));
+  const mapping = (data: any) => data.asset_list[0].agent_conversation_session.conversation_session.mapping;
+  const good = repairAgentUpscaleReceipt(state, load(), "fixture-source-uri");
+  assert.equal(good?.submitId, "confirmed-generation-id");
+  assert.equal(good?.historyId, "confirmed-history-id");
+  assert.equal(good?.creditsUsed, 4);
+  assert.equal(state.submitId, "original-user-message");
+  assert.equal(repairAgentUpscaleReceipt(state, load(), "another-source"), undefined);
+  assert.equal(repairAgentUpscaleReceipt({ ...state, historyId: "already-bound" }, load(), "fixture-source-uri"), undefined);
+  const missingParent = load();
+  mapping(missingParent)["original-tool-call"].metadata.parent_message_id = "different-user-message";
+  assert.equal(repairAgentUpscaleReceipt(state, missingParent, "fixture-source-uri"), undefined);
+  const userEcho = load();
+  mapping(userEcho)["original-tool-result"].author.role = "assistant";
+  assert.equal(repairAgentUpscaleReceipt(state, userEcho, "fixture-source-uri"), undefined);
+  const ambiguous = load();
+  const messages = mapping(ambiguous);
+  const second = structuredClone(messages["original-tool-result"]);
+  second.content.content_parts[0].text = second.content.content_parts[0].text.replace("confirmed-generation-id", "second-generation-id");
+  messages.second = second;
+  assert.equal(repairAgentUpscaleReceipt(state, ambiguous, "fixture-source-uri"), undefined);
+});
+
+function assetCase() {
+  const { page, history, legacy } = JSON.parse(fs.readFileSync("tests/fixtures/agent-hd-asset-recovery.json", "utf8"));
+  const state = createAgentObservation("conversation-asset");
+  const source = "tos-test-original";
+  const read = () => findAgentUpscaleAsset(page, state, source, "8k", "workspace-a");
+  const confirm = () => confirmAgentUpscaleAsset(read()!, history, state, source, "8k", "workspace-a");
+  const session = page.asset_list[0].agent_conversation_session;
+  return { state, read, confirm, page, history, legacy, session, record: session.submit_id_data_map["submission-001"] };
+}
+
+test("textual tool confirmation alone is not a receipt; the joined image and history yield the original", () => {
+  const { state, legacy, confirm, page } = assetCase();
+  mergeAgentSession(state, legacy);
+  assert.equal(state.submitId, undefined);
+  assert.equal(state.historyId, undefined);
+  state.historyId = "chat-001";
+  const result = confirm()!;
+  assert.equal(result.historyId, "history-001");
+  assert.equal(result.submitId, "submission-001");
+  assert.deepEqual(result.urls, ["https://fixture.invalid/confirmed-8k.png"]);
+  assert.equal(result.providerLabel, "8K");
+  assert.equal(result.creditsUsed, undefined);
+  assert.equal(state.complete, false);
+  assert.equal(findAgentUpscaleAsset(page, state, "tos-test-original", "4k", "workspace-a"), undefined);
+});
+
+test("asset binding rejects mismatched workspace, chat, user, source, submission, history and item", () => {
+  for (const mismatch of [
+    (v: any) => v.session.workspace_id = "other-workspace",
+    (v: any) => v.session.conversation_session.conversation_id = "other-chat",
+    (v: any) => v.session.conversation_session.mapping["user-001"].author.role = "assistant",
+    (v: any) => v.session.conversation_session.mapping["user-001"].content.content_parts[0].file.uri = "other-source",
+    (v: any) => v.record.task.submit_id = "other-submit",
+    (v: any) => v.record.submit_id = "other-submit",
+    (v: any) => v.record.resources[0].key = "other-source",
+    (v: any) => v.record.draft_content = "{}",
+    (v: any) => v.record.metrics_extra = "{}",
+    (v: any) => v.page.item_meta_list[0].item_id = "other-item",
+    (v: any) => v.page.item_meta_list[0].agent_history_id = "other-chat",
+    (v: any) => v.page.item_meta_list[0].history_id = "other-history",
+    (v: any) => v.state.historyId = "bound-history",
+    (v: any) => v.state.submitId = "bound-submit",
+    (v: any) => v.record.item_list[0].image.large_images[0].height = 2048,
+    (v: any) => v.page.asset_list.push(v.page.asset_list[0]),
+    (v: any) => v.session.submit_id_data_map.extra = v.record,
+  ]) {
+    const v = assetCase();
+    mismatch(v);
+    assert.equal(v.read(), undefined, String(mismatch));
+  }
+});
+
+test("the second history lookup must independently match every output and the requested resolution", () => {
+  for (const alter of [
+    (r: any) => r.submit_id = "wrong",
+    (r: any) => r.task.submit_id = "wrong",
+    (r: any) => r.history_record_id = "wrong",
+    (r: any) => r.item_list[0].common_attr.id = "wrong",
+    (r: any) => r.status = 30,
+    (r: any) => r.item_list[0].image.large_images[0].width++,
+    (r: any) => r.item_list[0].image.large_images[0].image_url = "http://fixture.invalid/wrong",
+    (r: any) => r.draft_content = r.draft_content.replace("8k", "4k"),
+    (r: any) => r.item_list.push(r.item_list[0]),
+  ]) {
+    const v = assetCase();
+    alter(v.history["history-001"]);
+    assert.equal(v.confirm(), undefined, String(alter));
+  }
+});
+
+test("chat media and conflicting explicit history identifiers never replace the real result", () => {
+  const { history, state } = assetCase();
+  state.submitId = "submission-001";
+  state.historyId = "history-001";
+  const original = history["history-001"];
+  for (const patch of [{ generate_type: 36 }, { history_record_id: "another" }, { submit_id: "another" }]) {
+    const row = { ...original, ...patch };
+    assert.equal(mergeAgentHistory(state, { history_list: [row] }).status, "running");
+    assert.equal(state.complete, false);
+    assert.deepEqual(state.urls, []);
+  }
+});
+
+test("4K recovery requires a 4K operation and full sized 4K original on both reads", () => {
+  const { page, history, record, state } = assetCase();
+  for (const row of [record, history["history-001"]]) {
+    row.draft_content = row.draft_content.replace("8k", "4k");
+    Object.assign(row.item_list[0].image.large_images[0], { width: 2608, height: 4096 });
+  }
+  const asset = findAgentUpscaleAsset(page, state, "tos-test-original", "4k", "workspace-a")!;
+  assert.equal(asset.height, 4096);
+  assert.equal(confirmAgentUpscaleAsset(asset, history, state, "tos-test-original", "4k", "workspace-a")?.providerLabel, "4K");
+  assert.equal(findAgentUpscaleAsset(page, state, "tos-test-original", "8k", "workspace-a"), undefined);
 });

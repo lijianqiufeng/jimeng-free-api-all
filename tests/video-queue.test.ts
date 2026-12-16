@@ -38,6 +38,7 @@ axios.defaults.adapter = async config => {
     const prompt = draft.component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].prompt;
     const history = `fixture-history-${submits.length + 1}`;
     submits.push({ prompt, token, history });
+    if (modes.get(prompt) === "reset-after-send") throw new axios.AxiosError("fixture reset", "ECONNRESET", config, {});
     if (modes.get(prompt) === "timeout") throw Object.assign(Error("fixture timeout"), { code: "ETIMEDOUT" });
     if (modes.get(prompt) === "4013") return { ...ok({}), data: { ret: 4013, errmsg: "fixture risk rejection" } };
     if (modes.get(prompt) === "1006") return { ...ok({}), data: { ret: 1006, errmsg: "fixture insufficient credits" } };
@@ -68,7 +69,7 @@ if (!restarting) {
   database.exec("CREATE TABLE canvas_tasks(id TEXT PRIMARY KEY, owner INTEGER NOT NULL, kind TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL, credential TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', history_id TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', deadline INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0)");
   for (let i = 0; i < 8; i++) database.prepare("INSERT INTO canvas_tasks(id,owner,kind,model,fingerprint,status,account_id,error,deadline) VALUES(?,?,'video','jimeng-video-seedance-2.5','','failed',?,'即梦提交结果未确认；未自动重提',?)").run(`legacy_unknown_${i}`, owner, i < 4 ? rich : base, Date.now() - 1000);
 }
-const { createTask, queryTask, cancelTask, runVideoQueueTick } = await import("../src/api/controllers/tasks.ts");
+const { createTask, queryTask, cancelTask, cancelUnsubmittedVideoTask, runVideoQueueTick } = await import("../src/api/controllers/tasks.ts");
 const row = (id: string) => database.prepare("SELECT * FROM canvas_tasks WHERE id=?").get(id) as any;
 const input = (id: string) => ({ id, model: "jimeng-video-seedance-2.5", prompt: id, ratio: "16:9", resolution: "720p", duration: 4, references: [] });
 async function wait(id: string, status: string) {
@@ -130,7 +131,10 @@ if (restarting) {
     const file = row(queued).payload_path;
     assert.ok(existsSync(file)); assert.ok(!readFileSync(file, "utf8").includes(queued));
     const before = submits.length;
-    assert.equal(cancelTask(owner2, queued).body.providerHold, false);
+    assert.equal((await cancelUnsubmittedVideoTask(owner, queued)).status, 404);
+    const cancelled = await cancelUnsubmittedVideoTask(owner2, queued);
+    assert.equal(cancelled.body.task?.providerHold, false);
+    assert.equal(cancelled.body.interruption?.phase, "unsubmitted");
     await runVideoQueueTick(); assert.equal(submits.length, before);
     assert.equal((await createTask(owner2, auth2, input(queued))).body.status, "canceled");
     const canceledFirst = "queue_cancel_before_create_fixture";
@@ -215,6 +219,34 @@ if (restarting) {
     await complete(b);
     await complete(c);
     await complete(fourth); pool.setAccountEnabled(third, false);
+
+    const account = pool.createAccount({ name: "fixture-transport_超级", sessionId: "fixture-transport" }).id;
+    credits.set("fixture-transport", 100);
+    await pool.refreshStatus(account);
+    pool.grantAccountLease(owner, account);
+    const disconnected = "queue_drained_transport_fixture", next = "queue_after_transport_fixture";
+    modes.set(disconnected, "reset-after-send");
+    await createTask(owner, auth, input(disconnected), account);
+    await runVideoQueueTick(); await wait(disconnected, "uncertain");
+    await createTask(owner, auth, input(next), account);
+    await runVideoQueueTick(); await wait(next, "running");
+    const original = row(disconnected), quote = JSON.parse(original.quote_json);
+    assert.equal(original.provider_hold, 1);
+    assert.ok(original.credential);
+    assert.equal(original.history_id, "");
+    assert.equal(pool.videoSubmissionTransportDrained(original), true);
+    assert.equal(pool.videoSubmissionTransportDrained({ ...original, paid_started_at: original.paid_started_at + 1 }), false);
+    assert.equal(pool.videoSubmissionTransportDrained({ ...original, quote_json: JSON.stringify({ ...quote, submissionTransportDrain: undefined }) }), false);
+    assert.equal(pool.videoSubmissionTransportDrained({ ...original, quote_json: JSON.stringify({ ...quote, estimatedCredits: undefined }) }), false);
+    assert.match((await queryTask(owner, disconnected)).body.error, /本地提交槽已释放/);
+    assert.equal(row(next).account_id, account);
+    assert.deepEqual(pool.videoAccountUsage().get(account), { active: 0, rendering: 1, billingPending: 0, reservedCredits: quote.estimatedCredits + JSON.parse(row(next).quote_json).estimatedCredits });
+    assert.equal((await cancelUnsubmittedVideoTask(owner, next)).body.interruption?.phase, "accepted");
+    assert.equal(row(next).status, "running");
+    assert.equal((await createTask(owner, auth, input(disconnected), account)).body.status, "uncertain");
+    assert.equal(submits.filter((row) => row.prompt === disconnected).length, 1);
+    await complete(next);
+    pool.setAccountEnabled(account, false);
 
     const shortage = "queue_insufficient_quote_fixture", beforeShortage = submits.length;
     await createTask(owner, auth, { ...input(shortage), duration: 20 }); await runVideoQueueTick(); await wait(shortage, "failed");

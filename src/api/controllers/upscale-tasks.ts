@@ -124,13 +124,20 @@ function publicTask(task: UpscaleTask) {
 function isAmbiguousNetworkError(error: unknown) {
   const value = error as { code?: string; message?: string };
   const code = String(value?.code || "");
-  if (code === "ETIMEDOUT" || code === "ECONNABORTED" || code === "ECONNRESET" || code === "EPIPE") return true;
+  if (["ETIMEDOUT", "ECONNABORTED", "ECONNRESET", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE", "ERR_CANCELED"].includes(code)) return true;
   const message = String(value?.message || "");
   return /(?:ETIMEDOUT|ECONNABORTED|ECONNRESET)\b/.test(message) || /(?:^|\s)timeout(?:\s|$)/i.test(message);
 }
 
 function isRisk4013(error: unknown) {
   return /\b4013\b/.test(String((error as { message?: string })?.message || error || ""));
+}
+
+function sameUpscaleOrigin(previous: UpscaleTask, current: UpscaleTask) {
+  return current.owner === previous.owner && current.account_id === previous.account_id
+    && current.fingerprint === previous.fingerprint && current.resolution === previous.resolution
+    && current.workspace_id === previous.workspace_id && current.conversation_id === previous.conversation_id
+    && current.reference_uri === previous.reference_uri && current.reference_item_id === previous.reference_item_id;
 }
 
 function restoreObservation(task: UpscaleTask): AgentObservation {
@@ -152,6 +159,8 @@ function persistObservation(id: string, observation: AgentObservation) {
   const conversationId = usableAgentId(observation.conversationId) || task!.conversation_id || "";
   const label = observation.providerLabel || task!.provider_label || "";
   const credits = observation.creditsUsed != null ? observation.creditsUsed : task!.credits_used;
+  if (conversationId === task!.conversation_id && submitId === task!.provider_task_id && historyId === task!.history_id
+    && label === task!.provider_label && credits === task!.credits_used) return;
   database.prepare("UPDATE agent_upscale_tasks SET conversation_id = ?, provider_task_id = ?, history_id = ?, provider_label = ?, credits_used = ? WHERE id = ? AND status IN ('submitting', 'running')")
     .run(conversationId, submitId, historyId, label, credits ?? null, id);
 }
@@ -159,6 +168,7 @@ function persistObservation(id: string, observation: AgentObservation) {
 function watchObservation(id: string, observation: AgentObservation): AgentObservation {
   const proxy = new Proxy(observation, {
     set(target, prop, value) {
+      if (Reflect.get(target, prop) === value) return true;
       Reflect.set(target, prop, value);
       if (prop === "submitId" || prop === "historyId" || prop === "providerLabel" || prop === "creditsUsed" || prop === "conversationId") {
         persistObservation(id, target);
@@ -208,11 +218,10 @@ function noProgressDeadline(task: UpscaleTask): number {
   return Math.min(task.deadline, started + NO_PROGRESS_DEADLINE_MS);
 }
 
-function failClosedIfNoProgress(id: string): boolean {
-  const task = get(id);
+function failClosedIfNoProgress(id: string, task = get(id)): boolean {
   if (!task || !active(task) || !task.conversation_id || task.provider_task_id || task.history_id || Date.now() < noProgressDeadline(task)) return false;
   stopLiveObservation(id);
-  database.prepare("UPDATE agent_upscale_tasks SET error = ? WHERE id = ? AND status = 'running'").run(NO_PROGRESS_TIMEOUT, id);
+  if (task.error !== NO_PROGRESS_TIMEOUT) database.prepare("UPDATE agent_upscale_tasks SET error = ? WHERE id = ? AND status = 'running'").run(NO_PROGRESS_TIMEOUT, id);
   return true;
 }
 
@@ -233,7 +242,6 @@ function succeedTask(id: string, observation: AgentObservation) {
 }
 
 function applyTerminal(id: string, observation: AgentObservation) {
-  persistObservation(id, observation);
   if (observation.failed) {
     failTask(id, observation.failed);
     return true;
@@ -259,23 +267,31 @@ function refreshHistory(id: string, token: string, observation: AgentObservation
 
 async function readHistory(id: string, token: string, observation: AgentObservation, signal: AbortSignal) {
   const task = get(id);
-  if ((!observation.submitId || !observation.historyId) && task?.workspace_id && observation.conversationId) {
-    await recoverAgentSession(token, task.workspace_id, observation, signal);
+  if (!task || !active(task) || signal.aborted) return;
+  // Keep asynchronous repairs private until both SSE writers and the stored row
+  // still agree with the exact binding from the start of this read.
+  const { conversationId, submitId, historyId } = observation;
+  let next = { ...observation, urls: [...observation.urls] };
+  const unchanged = () => {
+    const current = get(id);
+    return !signal.aborted && current && active(current) && sameUpscaleOrigin(task, current)
+      && current.provider_task_id === task.provider_task_id && current.history_id === task.history_id
+      && conversationId === task.conversation_id && observation.conversationId === conversationId
+      && observation.submitId === submitId && observation.historyId === historyId && !observation.complete;
+  };
+  if (!historyId && task.workspace_id && conversationId) {
+    const repaired = await recoverAgentSession(token, task.workspace_id, next, signal, task.reference_uri, task.resolution, Date.now() >= task.deadline);
+    if (!unchanged()) return;
+    if (repaired) {
+      if (repaired.conversationId !== conversationId || !repaired.submitId || !repaired.historyId) return;
+      next = repaired;
+    }
   }
-  if (signal.aborted || !active(get(id))) return;
-  const result = await queryAgentHistory(token, observation, signal, task?.workspace_id);
-  if (signal.aborted || !active(get(id))) return;
-  if (result.status === "succeeded") {
-    observation.urls = result.urls;
-    observation.historyId = result.historyId;
-    observation.complete = true;
-    if (result.providerLabel) observation.providerLabel = result.providerLabel;
-    if (result.creditsUsed != null) observation.creditsUsed = result.creditsUsed;
-  } else if (result.status === "failed") {
-    observation.failed = result.error;
-    observation.complete = true;
+  if (!next.complete) {
+    await queryAgentHistory(token, next, signal, task.workspace_id, task.reference_uri, task.resolution, Date.now() >= task.deadline);
+    if (!unchanged() || next.conversationId !== conversationId) return;
   }
-  persistObservation(id, observation);
+  database.transaction(() => { Object.assign(observation, next); persistObservation(id, observation); })();
 }
 
 function classifySubmitFailure(id: string, error: unknown, paidAttempted: boolean) {
@@ -285,7 +301,7 @@ function classifySubmitFailure(id: string, error: unknown, paidAttempted: boolea
     failTask(id, RISK_4013, error);
     return;
   }
-  if (paidAttempted && isAmbiguousNetworkError(error) && !task!.provider_task_id) {
+  if (paidAttempted && isAmbiguousNetworkError(error)) {
     // The Agent may have accepted the conversation before resetting the socket.
     // Preserve its IDs and credential for read-only subscription; never resend.
     database.prepare("UPDATE agent_upscale_tasks SET status = 'running' WHERE id = ? AND status = 'submitting'").run(id);
@@ -334,7 +350,7 @@ async function runMonitor(id: string, context?: { observation?: AgentObservation
     try { await refreshHistory(id, token, observation); } catch { /* Original result remains unconfirmed; never infer provider failure. */ }
     if (applyTerminal(id, observation) || !active(get(id))) return;
     stopLiveObservation(id);
-    database.prepare("UPDATE agent_upscale_tasks SET error = ? WHERE id = ? AND status = 'running'").run(WAIT_TIMEOUT, id);
+    if (get(id)?.error !== WAIT_TIMEOUT) database.prepare("UPDATE agent_upscale_tasks SET error = ? WHERE id = ? AND status = 'running'").run(WAIT_TIMEOUT, id);
   })();
   if (Date.now() >= task.deadline) {
     await finishWaiting();
@@ -342,16 +358,25 @@ async function runMonitor(id: string, context?: { observation?: AgentObservation
   }
   let nextHistoryAt = 0;
   let checkingHistory = false;
-  // A healthy subscription can stay open for the entire job. History lookup
-  // must run independently, including when an ID first arrives on either SSE.
+  let lastHistory = observation.historyId;
+  let lastSubmit = observation.submitId;
+  const checked = () => {
+    nextHistoryAt = Date.now() + HISTORY_POLL_MS;
+    lastHistory = observation.historyId;
+    lastSubmit = observation.submitId;
+  };
+  // One monitor owns polling until terminal, cancellation or the original deadline.
+  // A subscription may close normally or disconnect before the image is ready.
+  let stopPolling!: () => void;
+  const stopped = new Promise<void>(resolve => { stopPolling = resolve; });
   const historyPoll = setInterval(() => {
     const current = get(id);
-    if (!active(current)) return;
-    if (Date.now() >= current!.deadline) { void finishWaiting(); return; }
-    if (failClosedIfNoProgress(id)) return;
-    if (checkingHistory || Date.now() < nextHistoryAt) return;
+    if (!active(current) || liveObservations.get(id) !== observation) return stopPolling();
+    if (Date.now() >= current!.deadline) { void finishWaiting().finally(stopPolling); return; }
+    if (failClosedIfNoProgress(id, current)) return stopPolling();
+    if (checkingHistory || Date.now() < nextHistoryAt && lastHistory === observation.historyId && lastSubmit === observation.submitId) return;
     checkingHistory = true;
-    nextHistoryAt = Date.now() + HISTORY_POLL_MS;
+    checked();
     void refreshHistory(id, token, observation).then(() => applyTerminal(id, observation)).catch((error) => {
       if (Date.now() >= (get(id)?.deadline ?? Infinity)) { void finishWaiting(); return; }
       if (isRisk4013(error)) failTask(id, RISK_4013, error);
@@ -362,9 +387,9 @@ async function runMonitor(id: string, context?: { observation?: AgentObservation
       }
     }).finally(() => { checkingHistory = false; });
   }, 1000);
+  historyPoll.unref();
   try {
-    if (observation.historyId) nextHistoryAt = Date.now() + HISTORY_POLL_MS;
-    try { if (observation.historyId || !context) await refreshHistory(id, token, observation); } catch (error) {
+    try { if (observation.historyId || !context) { checked(); await refreshHistory(id, token, observation); } } catch (error) {
       if (Date.now() >= (get(id)?.deadline ?? Infinity)) { await finishWaiting(); return; }
       if (isRisk4013(error)) {
         failTask(id, RISK_4013, error);
@@ -379,7 +404,9 @@ async function runMonitor(id: string, context?: { observation?: AgentObservation
     if (failClosedIfNoProgress(id)) return;
     if (workspaceId && observation.conversationId) {
       await subscribeAgentWorkspace(token, workspaceId, observation, noProgressDeadline(get(id) || task));
-      persistObservation(id, observation);
+      if (applyTerminal(id, observation) || !active(get(id))) return;
+      if (Date.now() >= (get(id)?.deadline ?? Infinity)) { await finishWaiting(); return; }
+      checked();
       try { await refreshHistory(id, token, observation); } catch (error) {
         if (Date.now() >= (get(id)?.deadline ?? Infinity)) { await finishWaiting(); return; }
         if (isRisk4013(error)) {
@@ -405,6 +432,7 @@ async function runMonitor(id: string, context?: { observation?: AgentObservation
     const cooldown = accountFailureCooldown(error);
     if (current.account_id && cooldown != null) markFailure(current.account_id, cooldown);
   } finally {
+    if (liveObservations.get(id) === observation && active(get(id))) await stopped;
     clearInterval(historyPoll);
   }
 }
@@ -429,8 +457,7 @@ async function consumePaidStream(
   try {
     ensureMonitor(id, { observation, token, workspaceId });
     await consumeAgentStream(stream, observation, task.deadline);
-    persistObservation(id, observation);
-    if (applyTerminal(id, observation)) return;
+    if (liveObservations.get(id) !== observation || applyTerminal(id, observation)) return;
     if (!active(get(id))) return;
     try { await refreshHistory(id, token, observation); } catch (error) {
       const cooldown = accountFailureCooldown(error);
@@ -443,8 +470,9 @@ async function consumePaidStream(
     if (applyTerminal(id, observation)) return;
     ensureMonitor(id, { observation, token, workspaceId });
   } catch (error) {
-    if (Date.now() >= task.deadline) ensureMonitor(id, { observation, token, workspaceId });
-    else classifySubmitFailure(id, error, true);
+    // Once the paid handshake succeeded, a body transport error is not a rejection.
+    if (isRisk4013(error)) classifySubmitFailure(id, error, true);
+    else if (active(get(id)) && !applyTerminal(id, observation)) ensureMonitor(id, { observation, token, workspaceId });
   }
 }
 
@@ -509,13 +537,13 @@ export async function createUpscaleTask(owner: number, authorization: string, bo
   return { status: 202, body: publicTask(get(input.id)!) };
 }
 
-async function originalAccountDownload(task: UpscaleTask, body: Record<string, unknown>, requestedAccountId?: string) {
+async function originalAccountDownload(task: UpscaleTask, body: Record<string, unknown>, requestedAccountId?: string, exportTimeoutMs?: number) {
   if (task.status !== "succeeded" || !task.account_id || requestedAccountId !== task.account_id || !task.history_id || !task.provider_task_id
     || !Array.isArray(body.data) || !body.data.length) return { status: 200, body };
   let url: string | undefined;
   try {
     const token = readAccountSessionById(task.account_id);
-    url = await officialUpscaleImage(officialAssetReader(token), task.history_id, task.provider_task_id);
+    url = await officialUpscaleImage(officialAssetReader(token, exportTimeoutMs), task.history_id, task.provider_task_id);
   } catch { /* An unavailable official export does not discard the completed original result. */ }
   const current = get(task.id);
   if (!current || current.owner !== task.owner || current.account_id !== task.account_id || current.history_id !== task.history_id
@@ -528,12 +556,33 @@ export async function queryUpscaleTask(owner: number, id: string, refreshResult 
   let task = get(id);
   if (!task || task.owner !== owner) return { status: 404, body: { error: NOT_FOUND } };
   if (requestedAccountId && requestedAccountId !== task.account_id) return { status: 404, body: { error: NOT_FOUND } };
+  if (refreshResult && task.status === "running" && Date.now() >= task.deadline && !inflightPaid.has(id)) {
+    if (!task.account_id || requestedAccountId !== task.account_id || !task.workspace_id || !task.conversation_id) {
+      return { status: 409, body: { error: "原高清回执不完整，未重新生成" } };
+    }
+    const live = liveObservations.get(id) || watchObservation(id, restoreObservation(task));
+    try {
+      await refreshHistory(id, readAccountSessionById(task.account_id), live);
+      const updated = get(id);
+      if (!updated || !sameUpscaleOrigin(task, updated) || updated.status === "canceled") {
+        return { status: 409, body: { error: "原高清任务已变化，未重新生成" } };
+      }
+      applyTerminal(id, live);
+      const saved = get(id)!;
+      // Leave time within the Canvas client's 25-second original-result query.
+      return await originalAccountDownload(saved, publicTask(saved), requestedAccountId, 7_000);
+    } catch {
+      return { status: 503, body: { error: "原高清结果暂时无法读取，未重新生成" } };
+    } finally {
+      if (!monitors.has(id) && liveObservations.get(id) === live) liveObservations.delete(id);
+    }
+  }
   if (refreshResult && ["succeeded", "failed"].includes(task.status)) {
     if (!task.account_id || requestedAccountId !== task.account_id || !task.workspace_id || !task.conversation_id || !task.provider_task_id || !task.history_id) return { status: 409, body: { error: "原高清回执不完整，未重新生成" } };
     const observation = restoreObservation(task);
     try {
       const token = readAccountSessionById(task.account_id);
-      const result = await queryAgentHistory(token, observation, AbortSignal.timeout(15_000), task.workspace_id);
+      const result = await queryAgentHistory(token, observation, AbortSignal.timeout(15_000), task.workspace_id, task.reference_uri, task.resolution, true);
       if (result.status !== "succeeded" || observation.historyId !== task.history_id || observation.submitId !== task.provider_task_id) return { status: 503, body: { error: "原高清结果暂时无法读取，未重新生成" } };
       const current = get(id);
       if (!current || current.status !== task.status || current.account_id !== task.account_id || current.history_id !== task.history_id || current.provider_task_id !== task.provider_task_id || current.workspace_id !== task.workspace_id || current.conversation_id !== task.conversation_id) return { status: 409, body: { error: "原高清任务已变化，未重新生成" } };
@@ -543,12 +592,14 @@ export async function queryUpscaleTask(owner: number, id: string, refreshResult 
     }
   }
   if (task.status === "submitting" && task.conversation_id && !inflightPaid.has(id)) task = promoteReadOnly(task);
-  if (active(task) && !inflightPaid.has(id) && (Date.now() >= task.deadline || (task.credential && Date.now() - task.checked_at >= QUERY_THROTTLE_MS))) {
-    database.prepare("UPDATE agent_upscale_tasks SET checked_at = ? WHERE id = ?").run(Date.now(), id);
+  const now = Date.now();
+  if (active(task) && !inflightPaid.has(id) && !monitors.has(id) && !historyReads.has(id)
+    && (now >= task.deadline || task.credential) && now - task.checked_at >= QUERY_THROTTLE_MS) {
+    database.prepare("UPDATE agent_upscale_tasks SET checked_at = ? WHERE id = ?").run(now, id);
     ensureMonitor(id);
+    task = get(id)!;
   }
-  const current = get(id)!;
-  return originalAccountDownload(current, publicTask(current), requestedAccountId);
+  return originalAccountDownload(task, publicTask(task), requestedAccountId);
 }
 
 export function cancelUpscaleTask(owner: number, id: string) {
