@@ -83,6 +83,14 @@ function draftUpgradeState(task: Task) {
 function videoBillingState(task: Task) {
   return task.billing_json ? { billing: JSON.parse(task.billing_json), creditsUsed: JSON.parse(task.billing_json).amount } : task.kind === "video" && task.status === "succeeded" ? { billingPending: true } : {};
 }
+function imagePayment(task: Task) {
+  const payment = task.kind === "image" && task.quote_json ? JSON.parse(task.quote_json) : null;
+  return payment?.policy === "image-payment-v1" ? { ...payment, historyId: task.history_id } : undefined;
+}
+function imagePaymentState(task: Task) {
+  const payment = imagePayment(task);
+  return payment ? { accountId: task.account_id, imagePayment: payment, ...(task.status === "succeeded" && !task.billing_json ? payment.mode === "free" ? { creditsUsed: 0 } : { billingPending: true } : {}) } : {};
+}
 function videoQueueReason(task: Task) {
   const accounts = accountPool.list().filter(account => account.enabled && accountSupportsModel(account.name, task.model, true) && (!task.requested_account_id || account.id === task.requested_account_id));
   if (!accounts.length) return "等待可用超级账号，本视频尚未提交即梦";
@@ -104,7 +112,7 @@ function publicVideoQuote(task: Task) {
 const publicTask = (task: Task) => {
   const queueReason = task.kind === "video" && task.status === "queued" ? videoQueueReason(task) : undefined;
   const error = videoSubmissionReconciled(task) ? "已人工确认官网无对应记录并解除提交占槽；原任务与积分预留仍待核对，未重新生成" : task.error || queueReason;
-  return { id: task.id, status: task.kind === "video" && task.provider_hold && task.status === "failed" ? "uncertain" : ["submitting", "preparing"].includes(task.status) ? "running" : task.status, model: task.model, ...(task.result && task.status !== "canceled" ? { data: JSON.parse(task.result).map((item: any) => ({ ...item, ...(task.model === "jimeng-video-seedance-2.5-draft" ? { jimengMode: task.source_task_id ? "final" : "draft" } : {}) })) } : {}), ...draftUpgradeState(task), ...videoBillingState(task), ...(error ? { error } : {}), ...(queueReason ? { queueReason } : {}), ...(task.kind === "video" ? { accountId: task.account_id || null, ...(task.paid_started_at > 0 && task.quote_json ? { quote: publicVideoQuote(task) } : {}), creditBefore: task.credit_before, deadlineAt: task.deadline, providerStatus: task.provider_status || task.status, providerHold: Boolean(task.provider_hold) } : task.status === "canceled" && !task.fingerprint && !task.account_id ? { providerHold: false, providerStatus: "canceled" } : {}) };
+  return { id: task.id, ...imagePaymentState(task), status: task.kind === "video" && task.provider_hold && task.status === "failed" ? "uncertain" : ["submitting", "preparing"].includes(task.status) ? "running" : task.status, model: task.model, ...(task.result && task.status !== "canceled" ? { data: JSON.parse(task.result).map((item: any) => ({ ...item, ...(task.model === "jimeng-video-seedance-2.5-draft" ? { jimengMode: task.source_task_id ? "final" : "draft" } : {}) })) } : {}), ...draftUpgradeState(task), ...videoBillingState(task), ...(error ? { error } : {}), ...(queueReason ? { queueReason } : {}), ...(task.kind === "video" ? { accountId: task.account_id || null, ...(task.paid_started_at > 0 && task.quote_json ? { quote: publicVideoQuote(task) } : {}), creditBefore: task.credit_before, deadlineAt: task.deadline, providerStatus: task.provider_status || task.status, providerHold: Boolean(task.provider_hold) } : task.status === "canceled" && !task.fingerprint && !task.account_id ? { providerHold: false, providerStatus: "canceled" } : {}) };
 };
 const videoQueueRoot = path.join(path.dirname(process.env.DB_PATH || "./data/jimeng.db"), "private", "video-queue");
 const payloadPath = (task: Pick<Task, "owner" | "id" | "fingerprint">) => path.join(videoQueueRoot, `${crypto.createHash("sha256").update(`${task.owner}:${task.id}:${task.fingerprint}`).digest("hex")}.json.enc`);
@@ -280,6 +288,11 @@ export function runVideoQueueTick(): Promise<void> {
         continue;
       }
       if (input.kind !== "video") continue;
+      const accounts = accountPool.list().filter(account => account.enabled && accountSupportsModel(account.name, task.model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()) && (!task.requested_account_id || account.id === task.requested_account_id));
+      if (accounts.length && accounts.every(account => !account.status.error && Date.now() - Date.parse(account.status.checkedAt || "") < 10_000 && Number.isFinite(account.status.totalCredit) && account.status.totalCredit! < 5)) {
+        if (database.prepare("UPDATE canvas_tasks SET status='failed', provider_status='failed', error=? WHERE id=? AND status='queued'").run("即梦候选账号已确认低于最低 5 积分，未提交生成；原任务与预留保持", task.id).changes) await clearPayload(task);
+        continue;
+      }
       let minimumCredits: Map<string, number>;
       try {
         if ("sourceTaskId" in input) {
@@ -292,20 +305,29 @@ export function runVideoQueueTick(): Promise<void> {
       catch (error) {
         if ("sourceTaskId" in input && /^原样片/.test(String(error?.message || ""))) {
           if (database.prepare("UPDATE canvas_tasks SET status='failed', provider_status='failed', error=? WHERE id=? AND status='queued'").run(String(error.message), task.id).changes) await clearPayload(task);
-        }
+        } else database.prepare("UPDATE canvas_tasks SET error=? WHERE id=? AND status='queued'").run("候选账号官方报价暂未确认，等待重查；原任务保留，未提交生成", task.id);
         continue;
       } // An unavailable quote cannot admit a paid request.
-      const accounts = accountPool.list().filter(account => account.enabled && accountSupportsModel(account.name, task.model, true) && (!account.cooldownUntil || Date.parse(account.cooldownUntil) <= Date.now()) && (!task.requested_account_id || account.id === task.requested_account_id));
+      const usage = videoAccountUsage();
       // Busy but sufficiently funded accounts stay in the queue; only confirmed shortages fail.
-      if (accounts.length && accounts.every(account => !account.status.error && Date.now() - Date.parse(account.status.checkedAt || "") < 10_000 && Number.isFinite(account.status.totalCredit) && minimumCredits.has(account.id) && account.status.totalCredit! < Math.max(5, minimumCredits.get(account.id)!))) {
+      if (accounts.length && accounts.every(account => {
+        if (account.status.error || !(Date.now() - Date.parse(account.status.checkedAt || "") < 10_000) || !Number.isFinite(account.status.totalCredit) || !minimumCredits.has(account.id)) return false;
+        const held = usage.get(account.id), required = Math.max(5, minimumCredits.get(account.id)!);
+        return account.status.totalCredit! < required || !held?.active && !held?.rendering && !held?.billingPending && Math.max(0, account.status.totalCredit! - (held?.reservedCredits || 0)) < required;
+      })) {
         const available = Math.max(...accounts.map(account => account.status.totalCredit!)), required = Math.min(...accounts.map(account => minimumCredits.get(account.id)!));
-        const reason = `即梦账号积分不足：最高余额 ${available}，本次视频报价至少 ${required}；未提交生成，请补充积分后重试`;
+        const reserved = accounts.some(account => (usage.get(account.id)?.reservedCredits || 0) > 0);
+        const reason = reserved ? "即梦账号扣除原任务保留预留后可用积分不足；原任务与预留保持，未提交本次生成，请核对原任务或补充积分后重试" : `即梦账号积分不足：最高余额 ${available}，本次视频报价至少 ${required}；未提交生成，请补充积分后重试`;
         if (database.prepare("UPDATE canvas_tasks SET status='failed', provider_status='failed', error=? WHERE id=? AND status='queued'").run(reason, task.id).changes) await clearPayload(task);
         continue;
       }
       const settings = readVideoQueueSettings();
       const selected = reserveVideoAccount(task.id, settings.perAccountConcurrency, settings.totalConcurrency ?? Infinity, minimumCredits);
-      if (selected) startVideoDispatch(get(task.id)!, selected.sessionId);
+      if (selected) {
+        database.prepare("UPDATE canvas_tasks SET error='' WHERE id=? AND status='preparing' AND paid_started_at=0").run(task.id);
+        startVideoDispatch(get(task.id)!, selected.sessionId);
+      }
+      else database.prepare("UPDATE canvas_tasks SET error=? WHERE id=? AND status='queued'").run(accounts.some(account => !minimumCredits.has(account.id)) ? "部分候选账号官方报价未确认，等待可用账号；原任务保留，未提交生成" : "", task.id);
     }
   })().finally(() => { videoTick = undefined; });
   return videoTick;
@@ -322,7 +344,7 @@ export async function createTask(owner: number, authorization: string, body: unk
     return { status: 200, body: publicTask(previous) };
   }
   if (input.kind === "video") return enqueueVideo(owner, authorization, input, fingerprint, requestedAccountId);
-  const credential = await resolveAuthorization(authorization, requestedAccountId, input.model, true);
+  const credential = await resolveAuthorization(authorization, requestedAccountId, input.model, true, false, input.resolution);
   // resolveAuthorization yields: recheck for concurrent requests before inserting.
   const reserved = database.prepare("INSERT OR IGNORE INTO canvas_tasks (id, owner, kind, model, fingerprint, status, credential, account_id, deadline) VALUES (?, ?, ?, ?, ?, 'submitting', ?, ?, ?)").run(input.id, owner, input.kind, input.model, fingerprint, encrypt(credential.token), credential.accountId || "", Date.now() + 60 * 60_000);
   if (!reserved.changes) return createTask(owner, authorization, body, requestedAccountId);
@@ -330,7 +352,11 @@ export async function createTask(owner: number, authorization: string, body: unk
     database.prepare("UPDATE canvas_tasks SET history_id = ?, status = 'running', error = '' WHERE id = ? AND status IN ('submitting', 'uncertain') AND history_id=''").run(historyId, input.id);
   };
   const beforeSubmit = () => { const current = get(input.id); if (current?.status !== "submitting" || Date.now() >= current.deadline) throw Error("任务已取消或超时"); };
-  const work = generateImages(input.model, input.prompt, { ratio: input.ratio, resolution: input.resolution, filePaths: input.images, n: 1, onSubmitted, beforeSubmit }, credential.token);
+  const onPaymentPrepared = (payment: { mode: "free" | "credits"; submitId: string }) => {
+    const snapshot = { ...payment, policy: "image-payment-v1", taskId: input.id, accountId: credential.accountId, model: input.model, resolution: input.resolution };
+    if (!database.prepare("UPDATE canvas_tasks SET quote_json=? WHERE id=? AND status='submitting' AND history_id='' AND quote_json IS NULL").run(JSON.stringify(snapshot), input.id).changes) throw Error("当前账号图片任务已取消或提交状态已变化，未提交生成");
+  };
+  const work = generateImages(input.model, input.prompt, { ratio: input.ratio, resolution: input.resolution, filePaths: input.images, n: 1, onSubmitted, beforeSubmit, onPaymentPrepared }, credential.token);
   void work.catch((error) => {
     // Never return raw upstream errors, request configs, cookies or asset URLs.
     const message = String(error?.message || "");
@@ -352,7 +378,7 @@ export async function queryTask(owner: number, id: string, refreshResult = false
     if (!await refreshSucceededVideoResult(task)) return { status: 503, body: { id: task.id, status: task.status, providerStatus: task.provider_status, error: "原视频结果地址暂时无法刷新，请稍后重试" } };
     task = get(id)!;
   }
-  if ((task.kind === "video" ? task.provider_hold && task.history_id && task.credential : task.status === "running" && task.history_id && task.credential) && Date.now() - task.checked_at >= 5000) {
+  if ((task.kind === "video" ? task.provider_hold && task.history_id && task.credential : (task.status === "running" || task.status === "succeeded" && imagePayment(task)?.mode === "credits" && !task.billing_json) && task.history_id && task.credential) && Date.now() - task.checked_at >= 5000) {
     if (!polling.has(id)) {
       const current = task;
       database.prepare("UPDATE canvas_tasks SET checked_at = ? WHERE id = ?").run(Date.now(), id);
@@ -362,18 +388,28 @@ export async function queryTask(owner: number, id: string, refreshResult = false
         if (sample && Number(taskHistory(response, current.history_id)?.status) === 21) return;
         const result = readTaskResult(response, current);
         if (result.status === "running") return;
+        if (current.kind === "image" && current.status === "succeeded" && result.status !== "succeeded") return;
         if (result.status === "failed" && current.account_id) {
           const cooldownMs = accountFailureCooldown(result.error);
           if (cooldownMs !== null) markFailure(current.account_id, cooldownMs);
         }
         let billing;
         if (current.kind === "video" && result.status === "succeeded") try { billing = await readVideoBilling(decrypt(current.credential), current, taskHistory(response, current.history_id)); } catch { /* Keep the successful MP4 and original credential until its exact bill is confirmed. */ }
+        const payment = imagePayment(current), history = taskHistory(response, current.history_id);
+        const paidImage = payment?.mode === "credits";
+        if (paidImage && result.status === "succeeded" && history?.submit_id === payment.submitId) try {
+          billing = await readVideoBilling(decrypt(current.credential), current, history);
+        } catch { /* Retain the original image and credential; only query its original bill later. */ }
+        if (current.kind === "image" && current.status === "succeeded") {
+          if (billing) database.prepare("UPDATE canvas_tasks SET billing_json=?,credential='' WHERE id=? AND status='succeeded' AND account_id=? AND history_id=? AND billing_json IS NULL").run(JSON.stringify(billing), current.id, current.account_id, current.history_id);
+          return;
+        }
         const hold = current.kind === "video" && result.status === "succeeded" && !billing;
         let sampleSnapshot: string | null = null;
         if (sample && result.status === "succeeded") try { sampleSnapshot = encrypt(JSON.stringify(readDraftSource(response, current.history_id))); } catch { /* Keep a successful video without granting an unverified finalization. */ }
         const updated = current.kind === "video"
           ? database.prepare("UPDATE canvas_tasks SET status=CASE WHEN status='canceled' THEN status ELSE ? END, provider_status=?, result=?, error=CASE WHEN status='canceled' THEN error ELSE ? END, sample_snapshot_json=COALESCE(sample_snapshot_json,?), billing_json=COALESCE(billing_json,?), credential=CASE WHEN ?=1 THEN credential ELSE '' END, provider_hold=? WHERE id=? AND provider_hold=1 AND history_id=? AND account_id=?").run(result.status, result.status, result.status === "succeeded" ? JSON.stringify(result.urls.map((url) => ({ url }))) : "", result.status === "failed" ? result.error : "", sampleSnapshot, billing ? JSON.stringify(billing) : null, Number(hold), Number(hold), id, current.history_id, current.account_id)
-          : database.prepare("UPDATE canvas_tasks SET status = ?, result = ?, error = ?, credential = '' WHERE id = ? AND status = 'running'").run(result.status, result.status === "succeeded" ? JSON.stringify(result.urls.map((url) => ({ url }))) : "", result.status === "failed" ? result.error : "", id);
+          : database.prepare("UPDATE canvas_tasks SET status=?,result=?,error=?,billing_json=?,credential=CASE WHEN ?=1 THEN credential ELSE '' END WHERE id=? AND status='running'").run(result.status, result.status === "succeeded" ? JSON.stringify(result.urls.map((url) => ({ url }))) : "", result.status === "failed" ? result.error : "", billing ? JSON.stringify(billing) : null, Number(paidImage && result.status === "succeeded" && !billing), id);
         if (updated.changes && result.status === "succeeded" && current.status !== "succeeded" && current.account_id) markSuccess(current.account_id);
       })().catch((error) => {
         const cooldownMs = accountFailureCooldown(error);

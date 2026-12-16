@@ -7,7 +7,7 @@ import { getCredit, receiveCredit, request, uploadFile } from "./core.ts";
 import logger from "@/lib/logger.ts";
 import { JimengModelConfig, resolveImageModelConfig } from "./models.ts";
 import { isPremiumFreeImageModel } from "@/lib/account-pool.ts";
-import { assertPremiumImageEntitlement } from "./image-entitlements.ts";
+import { resolvePremiumImagePayment } from "./image-entitlements.ts";
 
 const DEFAULT_ASSISTANT_ID = 513695;
 export const DEFAULT_MODEL = "jimeng-image-5.0-lite";
@@ -197,6 +197,7 @@ export async function generateImages(
     onSubmitted,
     beforeSubmit,
     markSubmitted,
+    onPaymentPrepared,
   }: {
     ratio?: string;
     resolution?: string;
@@ -208,6 +209,7 @@ export async function generateImages(
     onSubmitted?: (historyId: string) => void;
     beforeSubmit?: () => void;
     markSubmitted?: () => void;
+    onPaymentPrepared?: (payment: { mode: "free" | "credits"; submitId: string }) => void;
   },
   refreshToken: string
 ) {
@@ -484,8 +486,9 @@ export async function generateImages(
   // 输出完整请求数据用于调试
 
   beforeSubmit?.();
-  await assertPremiumImageEntitlement(modelConfig, resolutionType, refreshToken);
+  const payment = await resolvePremiumImagePayment(modelConfig, resolutionType, refreshToken);
   beforeSubmit?.();
+  if (payment) onPaymentPrepared?.({ mode: payment, submitId });
   const { aigc_data } = await request(
     "post",
     "/mweb/v1/aigc_draft/generate",
