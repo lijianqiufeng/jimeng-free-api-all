@@ -1,6 +1,8 @@
 export const SEEDANCE_MODELS = {
   "jimeng-video-seedance-2.0": { resolutions: ["720p"], maxDuration: 15, images: 9, videos: 3, audios: 3, total: 12 },
   "jimeng-video-seedance-2.5": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, images: 30, videos: 10, audios: 10, total: 50 },
+  "jimeng-video-seedance-2.6": { resolutions: ["720p", "1080p", "4k"], maxDuration: 30, images: 30, videos: 10, audios: 10, total: 50 },
+  "jimeng-video-seedance-2.6-flash": { resolutions: ["720p", "1080p"], maxDuration: 30, images: 10, videos: 5, audios: 5, total: 20 },
   "jimeng-video-seedance-2.5-flash": { resolutions: ["480p", "720p"], maxDuration: 30, images: 10, videos: 5, audios: 5, total: 20 },
   "jimeng-video-seedance-2.5-long": { resolutions: ["720p"], maxDuration: 180, images: 30, videos: 10, audios: 10, total: 50 },
   "jimeng-video-seedance-2.5-draft": { resolutions: ["480p"], maxDuration: 30, images: 30, videos: 10, audios: 10, total: 50 },
@@ -11,16 +13,26 @@ export const SEEDANCE_MODELS = {
 export type SeedanceModel = keyof typeof SEEDANCE_MODELS;
 export type SeedanceReference = { kind: "image" | "video" | "audio"; url: string };
 export const isLongVideo = (model: string) => model === "jimeng-video-seedance-2.5-long";
+export const isSeedance26 = (model: string) => model === "jimeng-video-seedance-2.6" || model === "jimeng-video-seedance-2.6-flash";
+export function seedance26Benefit(model: string, resolution: string, hasVideo: boolean) {
+  const flash = model === "jimeng-video-seedance-2.6-flash";
+  return `seedance_26_${flash ? "flash_" : ""}${resolution}_${hasVideo ? "output" : flash ? "no_input_video" : "no_input_video_output"}`;
+}
 /** The quote and paid draft use the same official commerce branch. */
 export function seedanceVideoPrice(model: string, resolution: string, hasVideo: boolean, raw: any) {
   const prices = raw?.commercial_config?.resolution_price_configs?.find((price: any) => price.resolution === resolution);
   if (isLongVideo(model)) return hasVideo ? prices?.long_video_price : prices?.no_input_video_long_video_price;
   return model === "jimeng-video-seedance-2.0"
     ? hasVideo ? raw?.commercial_config?.format_conf?.unified_edit_input_video : raw?.commercial_config?.default
-    : ["jimeng-video-seedance-2.5", "jimeng-video-seedance-2.5-draft", "jimeng-video-seedance-2.5-flash"].includes(model) && !hasVideo ? prices?.no_input_video_price : prices?.price;
+    : (isSeedance26(model) || ["jimeng-video-seedance-2.5", "jimeng-video-seedance-2.5-draft", "jimeng-video-seedance-2.5-flash"].includes(model)) && !hasVideo ? prices?.no_input_video_price : prices?.price;
 }
 export function seedanceVideoBenefit(model: string, resolution: string, hasVideo: boolean, raw: any): string | undefined {
   const price = seedanceVideoPrice(model, resolution, hasVideo, raw);
+  if (isSeedance26(model) && (raw?.model_req_key !== (model.endsWith("-flash") ? "dreamina_seedance_46_flash" : "dreamina_seedance_46_pro")
+    || !(SEEDANCE_MODELS[model].resolutions as readonly string[]).includes(resolution)
+    || raw.commercial_config?.resolution_price_configs?.filter((p: any) => p.resolution === resolution).length !== 1
+    || price?.resource_id !== "generate_video" || price.resource_id_type !== "str" || price.resource_sub_type !== "aigc"
+    || price.benefit_type !== seedance26Benefit(model, resolution, hasVideo))) return;
   if (model === "jimeng-video-seedance-2.5-flash" && (raw?.model_req_key !== "dreamina_seedance_45_flash" || !["480p", "720p"].includes(resolution) || price?.resource_id !== "generate_video" || price?.resource_id_type !== "str" || price?.resource_sub_type !== "aigc" || price?.benefit_type !== `seedance_25_flash_${resolution}_${hasVideo ? "output" : "no_input_video"}`)) return;
   if (isLongVideo(model) && (resolution !== "720p" || price?.resource_id !== "generate_video" || price?.resource_id_type !== "str" || price?.resource_sub_type !== "aigc" || price?.benefit_type !== (hasVideo ? "seedance_25_long_video_720p_output" : "seedance_25_long_video_720p_no_input_video_output"))) return;
   return typeof price?.benefit_type === "string" && price.benefit_type ? price.benefit_type : undefined;

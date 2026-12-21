@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import axios from "axios";
 import CRC32 from "crc-32";
 import models from "./fixtures/seedance-models.json";
@@ -24,7 +25,14 @@ test("risk diagnostics preserve only the explicit reason and safe upstream trace
   assert.throws(() => checkResult(response({ ret: "4013", errmsg: "risk rejected", fail_starling_key: "https://private.test/token", logid: "cookie=secret" })), (error: any) => error.upstreamCode === 4013 && !error.riskReason && !error.upstreamLogId);
 });
 const vodStages: string[] = [];
-childProcess.execFile = ((_file: string, _args: string[], _options: unknown, callback: Function) => callback(null, JSON.stringify({ format: { duration: referenceDuration }, streams: [{ codec_type: "video", width: 1280, height: 720, avg_frame_rate: "24/1" }, { codec_type: "audio" }] }))) as any;
+childProcess.execFile = ((_file: string, _args: string[], _options: unknown, callback: Function) => {
+  const child = new EventEmitter();
+  queueMicrotask(() => {
+    callback(null, JSON.stringify({ format: { duration: referenceDuration }, streams: [{ codec_type: "video", width: 1280, height: 720, avg_frame_rate: "24/1" }, { codec_type: "audio" }] }));
+    child.emit("close", 0);
+  });
+  return child;
+}) as any;
 globalThis.fetch = async url => {
   assert.match(String(url), /^https:\/\/fixture\.tos-cn-beijing\.volces\.com\//);
   if (fetchFails) throw Error("mock reference outage");

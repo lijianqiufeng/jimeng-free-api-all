@@ -9,6 +9,7 @@ import util from "@/lib/util.ts";
 import db from "@/lib/database.ts";
 import { AccountPriorityError, assertNewAccountAllowed } from "@/lib/account-priority.ts";
 import { requiresPaidCredit } from "@/lib/account-pool.ts";
+import { quoteSeedream55 } from "@/api/controllers/seedream-55.ts";
 
 const MAX_REFERENCE_IMAGES = 10;
 
@@ -40,6 +41,13 @@ function collectReferenceImagePaths(bodyFilePath: any, bodyFilePaths: any, files
 
 export default {
   prefix: "/v1/images",
+
+  get: {
+    "/seedream-55/quote": async (request: Request) => {
+      request.validate("headers.authorization", _.isString);
+      return quoteSeedream55(request.headers.authorization);
+    },
+  },
 
   post: {
     "/generations": async (request: Request) => {

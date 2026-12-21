@@ -4,6 +4,18 @@
 
 ---
 
+## 画布新增模型
+
+无限画布的托管任务使用 `POST /v1/tasks`，原编号查询使用 `GET /v1/tasks/:id`。任务编号、模型与输入在首次提交前保存。请求发出后遇到断流，保留同一编号和账号查询。
+
+| 模型 ID | 清晰度 | 每个任务 | 参考图片 / 视频 / 音频 / 总数上限 |
+| --- | --- | --- | --- |
+| `jimeng-video-seedance-2.6` | `720p`、`1080p`、`4k` | 4–30 秒 | 30 / 10 / 10 / 50 |
+| `jimeng-video-seedance-2.6-flash` | `720p`、`1080p` | 4–30 秒 | 10 / 5 / 5 / 20 |
+| `jimeng-image-5.5` | `1.5k`、`2k`、`3k` | 1 张 | 10 / 0 / 0 / 10 |
+
+详见[模型接入与验证记录](docs/JIMENG-MODELS-20261220.md)。下文早期接口示例、固定价格和降级规则不适用于这三个新模型。
+
 ## 画布四视频模型异步任务
 
 本节记录最初接入时的接口约定。原阶段仅做离线验证。当前状态见[项目状态](docs/PROJECT-STATUS.md)，账号选择与队列以[托管视频队列](docs/VIDEO-QUEUE.md)为准。
@@ -558,7 +570,8 @@ curl -X DELETE http://localhost:8000/v1/upscale/tasks/upscale_task_demo_01 \
 
 | 模型 ID | 说明 | 分辨率 |
 |---|---|---|
-| `jimeng-image-5.0-pro` | Seedream 5.0 Pro（最新） | 4K / 2K / 1.5K |
+| `jimeng-image-5.5` | Seedream 5.5 | 3K / 2K / 1.5K |
+| `jimeng-image-5.0-pro` | Seedream 5.0 Pro | 4K / 2K / 1.5K |
 | `jimeng-image-5.0-lite` | Seedream 5.0 Lite（默认） | 4K / 2K |
 | `jimeng-image-4.7` | Seedream 4.7 | 4K / 2K |
 | `jimeng-image-4.6` | Seedream 4.6 | 4K / 2K |
@@ -569,11 +582,15 @@ curl -X DELETE http://localhost:8000/v1/upscale/tasks/upscale_task_demo_01 \
 | `jimeng-image-3.0` | Seedream 3.0 | 1K |
 | `jimeng-image-2.0-pro` | Seedream 2.0 Pro | 仅 1K |
 
+画布在 `POST /v1/tasks` 使用 `jimeng-image-5.5`，每个编号 1 张，可用 0–10 张参考图。按原账号的文生图或混合规则核对对应档位。只读展示报价使用 `GET /v1/images/seedream-55/quote`，需托管凭证。最终消费由原单的已确认账单确定。
+
 ### 视频模型
 
 | 模型 ID | 说明 | 分辨率 | 时长 |
 |---|---|---|---|
-| `jimeng-video-seedance-2.5` | Seedance 2.5 | 720p | 5s / 10s |
+| `jimeng-video-seedance-2.6` | Seedance 2.6（画布任务） | 720p / 1080p / 4k | 4–30 秒 |
+| `jimeng-video-seedance-2.6-flash` | Seedance 2.6 Flash（画布任务） | 720p / 1080p | 4–30 秒 |
+| `jimeng-video-seedance-2.5` | Seedance 2.5（画布普通任务） | 480p / 720p / 1080p | 4–30 秒 |
 | `jimeng-video-seedance-2.0` | Seedance 2.0（默认） | 720p | 4s ~ 15s（默认 5s） |
 | `jimeng-video-seedance-2.0-pro` | `jimeng-video-seedance-2.0` 的兼容别名 | 720p | 4s ~ 15s（默认 5s） |
 | `jimeng-video-seedance-2.0-fast` | Seedance 2.0 Fast | 720p | 4s ~ 15s（默认 5s） |
@@ -592,6 +609,10 @@ curl -X DELETE http://localhost:8000/v1/upscale/tasks/upscale_task_demo_01 \
 ---
 
 ## 7. 积分消耗说明
+
+画布新模型按执行账号重新核价。视频报价见 `GET /v1/videos/quote`，Seedream 5.5 见 `GET /v1/images/seedream-55/quote`。展示价格随活动、清晰度和参考视频变化，最终按原账号和原提交编号的已确认账单处理。5.5 不自动降低清晰度或领取赠送积分。
+
+### 早期通用图片调用
 
 每次图像调用返回的图片数量由 `n` 控制（默认 1 张，最多 8 张），按模型、分辨率和张数消耗积分（实际以即梦账户余额为准）：
 

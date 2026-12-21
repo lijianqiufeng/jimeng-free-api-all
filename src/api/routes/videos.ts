@@ -29,7 +29,7 @@ export default {
         '/policy': async (request: Request) => {
             request.validate('headers.authorization', _.isString);
             if (!tokenSplit(request.headers.authorization).some(token => db.validateApiKey(token).valid)) return new Response({ error: 'API Key 无效' }, { statusCode: 401 });
-            return { accountPolicy: 'super-only', videoQueuePolicy: 'serial-submit-on-accepted-v2', longVideoPolicy: 'official-long-video-v1', accountPriority: accountPriorityReceipt };
+            return { accountPolicy: 'super-only', videoQueuePolicy: 'serial-submit-on-accepted-v2', longVideoPolicy: 'official-long-video-v1', seedance26Policy: 'official-26-v1', accountPriority: accountPriorityReceipt };
         },
         '/quote': async (request: Request) => {
             request.validate('headers.authorization', _.isString);

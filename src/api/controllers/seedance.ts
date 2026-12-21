@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { imageSize } from "image-size";
 import { request, uploadFile } from "./core.ts";
 import { fetchVideoModelConfigs, resolveVideoModelConfig } from "./models.ts";
-import { isLongVideo, seedanceInput, seedanceVideoBenefit } from "./seedance-contract.ts";
+import { SEEDANCE_MODELS, isLongVideo, isSeedance26, seedanceInput, seedanceVideoBenefit } from "./seedance-contract.ts";
 import { UploadError, seedanceUploadUser, uploadSeedanceReference } from "./seedance-upload.ts";
 import { assertDraftSourceAvailable, buildGenerateFromDraft, readDraftSource, type DraftSource } from "./seedance-draft-protocol.ts";
 
@@ -14,26 +14,30 @@ export type SeedanceSubmitHooks = { beforeSubmit(): void; onSubmitted(id: string
 export async function submitSeedanceVideo(input: ReturnType<typeof seedanceInput>, token: string, hooks: SeedanceSubmitHooks) {
   const isDraft = input.model === "jimeng-video-seedance-2.5-draft";
   const isLong = isLongVideo(input.model);
-  let config = isLong ? (await fetchVideoModelConfigs(token, true)).find(model => model.id === input.model) : await resolveVideoModelConfig(input.model, token);
-  if (!config) throw Error("当前账号未确认可用超长视频模式，未提交生成");
+  const is26 = isSeedance26(input.model);
+  const lookup = async () => (await fetchVideoModelConfigs(token, true)).find(model => model.id === input.model);
+  let config = isLong || is26 ? await lookup() : await resolveVideoModelConfig(input.model, token);
+  if (!config) throw Error(is26 ? "当前账号未开放所选 Seedance 2.6 模型，未提交生成" : "当前账号未确认可用超长视频模式，未提交生成");
   if (config.source !== "dynamic" || config.raw?.model_status !== 0) throw Error("当前账号未确认可用视频模型，未提交生成");
   if (isDraft && (config.modelReqKey !== "dreamina_seedance_45_pro_draft" || config.raw?.extra?.is_draft_mode !== true)) throw Error("当前账号未确认可用样片模式，未提交生成");
   if (!config.supportedResolutions.includes(input.resolution) || !config.supportedDurations?.includes(input.duration)) throw Error("当前账号不支持所选视频参数，未提交生成");
-  const is25 = isLong || isDraft || input.model === "jimeng-video-seedance-2.5" || input.model === "jimeng-video-seedance-2.5-flash", materials: Record<string, unknown>[] = [];
-  const checkLongReferences = () => {
-    if (!isLong) return;
+  const extended = SEEDANCE_MODELS[input.model].maxDuration >= 30, materials: Record<string, unknown>[] = [];
+  const checkReferences = () => {
+    if (!isLong && !is26) return;
     const option = config?.raw?.options?.find((item: any) => item.key === "unified_edit"), limits = option?.unified_edit_config;
-    if (config?.mode !== "long" || !config.durationRange || !config.supportedDurations?.includes(input.duration) || option?.forbidden_display !== false || !Number.isInteger(limits?.max_total_count) || input.references.length > limits.max_total_count || !Number.isInteger(config.raw.extra?.max_prompt_length) || input.prompt.length > config.raw.extra.max_prompt_length) throw Error("当前账号超长视频素材或时长能力未确认，未提交生成");
+    const ratios = config?.raw?.options?.find((item: any) => item.key === "video_aspect_ratio")?.enum_val;
+    if (is26 && (!ratios?.string_value?.includes(input.ratio) || ratios.disabled_string_value?.includes(input.ratio))) throw Error("当前账号未确认所选视频比例，未提交生成");
+    if (!config || isLong && (config.mode !== "long" || !config.durationRange) || config.raw?.model_status !== 0 || !config.supportedResolutions.includes(input.resolution) || !config.supportedDurations?.includes(input.duration) || option?.forbidden_display !== false || !Number.isInteger(limits?.max_total_count) || input.references.length > limits.max_total_count || !Number.isInteger(config.raw.extra?.max_prompt_length) || input.prompt.length > config.raw.extra.max_prompt_length) throw Error("当前账号视频素材或时长能力未确认，未提交生成");
     for (const [kind, materialType] of [["image", 1], ["video", 2], ["audio", 3]] as const) {
       const refs = input.references.filter(ref => ref.kind === kind), rule = limits.supported_materials?.find((item: any) => item.material_type === materialType)?.limit;
-      if (refs.length && (!Number.isInteger(rule?.max_count) || refs.length > rule.max_count)) throw Error("当前账号超长视频素材数量不支持，未提交生成");
+      if (refs.length && (!Number.isInteger(rule?.max_count) || refs.length > rule.max_count)) throw Error("当前账号视频素材数量不支持，未提交生成");
       if (kind !== "image" && refs.length && materials.length) {
         const seconds = materials.filter(material => material.material_type === kind).map(material => Number((material[`${kind}_info`] as any)?.duration) / 1000);
-        if (![rule.min_duration, rule.max_duration, limits[`max_total_${kind}_duration`]].every(value => Number.isFinite(value) && value > 0) || seconds.some(value => value < rule.min_duration || value > rule.max_duration) || seconds.reduce((sum, value) => sum + value, 0) > limits[`max_total_${kind}_duration`]) throw Error("当前账号超长视频参考时长不支持，未提交生成");
+        if (![rule.min_duration, rule.max_duration, limits[`max_total_${kind}_duration`]].every(value => Number.isFinite(value) && value > 0) || seconds.some(value => value < rule.min_duration || value > rule.max_duration) || seconds.reduce((sum, value) => sum + value, 0) > limits[`max_total_${kind}_duration`]) throw Error("当前账号视频参考时长不支持，未提交生成");
       }
     }
   };
-  checkLongReferences();
+  checkReferences();
   let userId = "";
   const referenceCounts = { video: 0, audio: 0 };
   for (const ref of input.references) {
@@ -48,7 +52,7 @@ export async function submitSeedanceVideo(input: ReturnType<typeof seedanceInput
       const index = ++referenceCounts[ref.kind];
       try {
         userId ||= await seedanceUploadUser(token, ref.kind, hooks.beforeSubmit);
-        materials.push(node({ material_type: ref.kind, [`${ref.kind}_info`]: node({ type: ref.kind, source_from: "upload", name: "", ...await uploadSeedanceReference(token, ref as { kind: "video" | "audio"; url: string }, is25 ? 30 : 15, hooks.beforeSubmit, userId) }) }));
+        materials.push(node({ material_type: ref.kind, [`${ref.kind}_info`]: node({ type: ref.kind, source_from: "upload", name: "", ...await uploadSeedanceReference(token, ref as { kind: "video" | "audio"; url: string }, extended ? 30 : 15, hooks.beforeSubmit, userId) }) }));
       } catch (error) {
         if (error instanceof UploadError) error.message = error.message.replace(/^参考(视频|音频)/, `参考$1 ${index}：`);
         throw error;
@@ -57,12 +61,12 @@ export async function submitSeedanceVideo(input: ReturnType<typeof seedanceInput
   }
   for (const kind of ["video", "audio"]) {
     const total = materials.reduce((sum, material) => sum + Number((material[`${kind}_info`] as any)?.duration || 0), 0);
-    if (total > (is25 ? 30200 : kind === "video" ? 15200 : 15000)) throw Error("参考音视频总时长超限，未提交生成");
+    if (total > (extended ? 30200 : kind === "video" ? 15200 : 15000)) throw Error("参考音视频总时长超限，未提交生成");
   }
-  if (isLong) {
-    config = (await fetchVideoModelConfigs(token, true)).find(model => model.id === input.model);
-    if (!config) throw Error("当前账号未确认可用超长视频模式，未提交生成");
-    checkLongReferences();
+  if (isLong || is26 && materials.length) {
+    config = await lookup();
+    if (!config) throw Error("当前账号未确认所选视频模式，未提交生成");
+    checkReferences();
   }
   const hasVideo = input.references.some(ref => ref.kind === "video");
   const benefitType = seedanceVideoBenefit(input.model, input.resolution, hasVideo, config.raw);

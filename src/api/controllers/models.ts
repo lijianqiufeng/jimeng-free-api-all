@@ -32,6 +32,7 @@ const MODEL_CACHE_TTL_MS = Number(process.env.JIMENG_MODEL_CACHE_TTL_MS || 5 * 6
 const SEEDANCE_2_DURATIONS = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 const IMAGE_REQ_KEY_IDS: Record<string, string> = {
+  high_aes_general_v55: "jimeng-image-5.5",
   high_aes_general_v50p_large: "jimeng-image-5.0-pro",
   high_aes_general_v50: "jimeng-image-5.0-lite",
   high_aes_general_v43: "jimeng-image-4.7",
@@ -45,6 +46,8 @@ const IMAGE_REQ_KEY_IDS: Record<string, string> = {
 };
 
 const VIDEO_REQ_KEY_IDS: Record<string, string> = {
+  dreamina_seedance_46_pro: "jimeng-video-seedance-2.6",
+  dreamina_seedance_46_flash: "jimeng-video-seedance-2.6-flash",
   dreamina_seedance_45_pro: "jimeng-video-seedance-2.5",
   dreamina_seedance_45_flash: "jimeng-video-seedance-2.5-flash",
   dreamina_seedance_45_pro_draft: "jimeng-video-seedance-2.5-draft",
@@ -62,6 +65,12 @@ const VIDEO_REQ_KEY_IDS: Record<string, string> = {
 };
 
 const STATIC_IMAGE_MODELS: JimengModelConfig[] = [
+  {
+    id: "jimeng-image-5.5", type: "image", name: "Seedream 5.5",
+    description: "即梦 Seedream 5.5，支持文生图和参考图编辑",
+    modelReqKey: "high_aes_general_v55", defaultResolution: "2k",
+    supportedResolutions: ["3k", "2k", "1.5k"], source: "static",
+  },
   {
     id: "jimeng-image-5.0-pro",
     type: "image",
@@ -175,6 +184,20 @@ const STATIC_IMAGE_MODELS: JimengModelConfig[] = [
 ];
 
 const STATIC_VIDEO_MODELS: JimengModelConfig[] = [
+  {
+    id: "jimeng-video-seedance-2.6", type: "video", name: "Seedance 2.6",
+    description: "即梦 Seedance 2.6，按当前账号官方报价提交",
+    modelReqKey: "dreamina_seedance_46_pro", defaultResolution: "720p",
+    supportedResolutions: ["720p", "1080p", "4k"],
+    supportedDurations: Array.from({ length: 27 }, (_, i) => i + 4), defaultDuration: 4, supportsLongDuration: true, source: "static",
+  },
+  {
+    id: "jimeng-video-seedance-2.6-flash", type: "video", name: "Seedance 2.6 Flash",
+    description: "即梦 Seedance 2.6 Flash，按当前账号官方报价提交",
+    modelReqKey: "dreamina_seedance_46_flash", defaultResolution: "720p",
+    supportedResolutions: ["720p", "1080p"],
+    supportedDurations: Array.from({ length: 27 }, (_, i) => i + 4), defaultDuration: 4, supportsLongDuration: true, source: "static",
+  },
   {
     id: "jimeng-video-seedance-2.5-flash",
     type: "video",
@@ -459,7 +482,7 @@ function collectResolutionStrings(value: any, out: string[] = [], seen = new Set
   if (!value) return out;
   if (typeof value === "string") {
     const normalized = value.toLowerCase();
-    if (/^(480p|720p|1080p|1k|1\.5k|2k|4k)$/.test(normalized) && !out.includes(normalized)) {
+    if (/^(480p|720p|1080p|1k|1\.5k|2k|3k|4k)$/.test(normalized) && !out.includes(normalized)) {
       out.push(normalized);
     }
     return out;
@@ -500,7 +523,7 @@ function collectPreferredResolutions(value: any, path: string[] = [], out: strin
 }
 
 function sortImageResolutions(resolutions: string[]) {
-  const priority = ["4k", "2k", "1.5k", "1k"];
+  const priority = ["4k", "3k", "2k", "1.5k", "1k"];
   return priority.filter((resolution) => resolutions.includes(resolution));
 }
 
@@ -627,10 +650,16 @@ function parseVideoModel(candidate: any): JimengModelConfig | null {
     ]) ||
     staticConfig?.name ||
     modelReqKey;
-  const supportedResolutions = inferVideoResolutions(staticConfig, candidate);
+  const seedance26 = modelReqKey === "dreamina_seedance_46_pro" || modelReqKey === "dreamina_seedance_46_flash";
+  const resolution = candidate.options?.find((item: any) => item.key === "resolution")?.enum_val;
+  const supportedResolutions = seedance26
+    ? (staticConfig?.supportedResolutions || []).filter(name => resolution?.string_value?.includes(name) && !resolution.disabled_string_value?.includes(name))
+    : inferVideoResolutions(staticConfig, candidate);
   const benefits = collectVideoBenefits(candidate, supportedResolutions, staticConfig);
-  const frames = candidate.options?.find((option: any) => option.key === "frames")?.enum_val?.int_value;
-  const durations = Array.isArray(frames) ? frames.filter((value: unknown) => typeof value === "number" && value > 0 && value % 24 === 0).map((value: number) => value / 24) : undefined;
+  const frameOptions = candidate.options?.find((option: any) => option.key === "frames")?.enum_val;
+  const frames = frameOptions?.int_value;
+  if (seedance26 && (!supportedResolutions.length || !Array.isArray(frames) || !frames.length)) return null;
+  const durations = Array.isArray(frames) ? frames.filter((value: unknown) => typeof value === "number" && value > 0 && value % 24 === 0 && (!seedance26 || !frameOptions.disabled_int_value?.includes(value))).map((value: number) => value / 24) : undefined;
 
   return {
     ...(staticConfig || {}),
@@ -647,7 +676,7 @@ function parseVideoModel(candidate: any): JimengModelConfig | null {
       (supportedResolutions.includes("720p") ? "720p" : supportedResolutions[0] || "720p"),
     supportedResolutions,
     benefits,
-    ...(durations?.length ? { supportedDurations: durations, defaultDuration: durations[0] } : {}),
+    ...(seedance26 || durations?.length ? { supportedDurations: durations, defaultDuration: durations?.[0] } : {}),
     defaultBenefit:
       benefits[supportedResolutions[0]] ||
       Object.values(benefits)[0] ||
@@ -682,7 +711,7 @@ function uniqueModels(models: JimengModelConfig[]) {
   return [...byKey.values()];
 }
 
-async function fetchImageModelConfigs(refreshToken: string, refresh = false) {
+export async function fetchImageModelConfigs(refreshToken: string, refresh = false) {
   const result = await request("post", "/mweb/v1/get_common_config", refreshToken, {
     params: {
       web_version: WEB_VERSION,

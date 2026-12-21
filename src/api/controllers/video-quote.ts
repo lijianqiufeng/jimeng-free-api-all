@@ -3,7 +3,7 @@ import { newAccountAllowed, newVideoAccountAllowed } from "@/lib/account-priorit
 import db from "@/lib/database.ts";
 import { request, tokenSplit } from "./core.ts";
 import { fetchVideoModelConfigs, getStaticModelReqKey } from "./models.ts";
-import { SEEDANCE_MODELS, isLongVideo, seedanceVideoBenefit, seedanceVideoPrice, type SeedanceModel } from "./seedance-contract.ts";
+import { SEEDANCE_MODELS, isLongVideo, isSeedance26, seedanceVideoBenefit, seedanceVideoPrice, type SeedanceModel } from "./seedance-contract.ts";
 
 type QuoteInput = { model: SeedanceModel; resolution: string; duration: number; hasVideo: boolean; referenceVideoSeconds: number; operation?: "generate-from-draft" };
 type Snapshot = { accountId?: string; accountName?: string; models: Awaited<ReturnType<typeof fetchVideoModelConfigs>>; rules: any[]; assets: any[]; checkedAt: string };
@@ -58,6 +58,7 @@ function snapshotPrice(input: QuoteInput, snapshot: Snapshot) {
       const resolutionAllowed = input.operation === "generate-from-draft" ? upgrade?.string_value?.includes(input.resolution) && !upgrade?.disabled_string_value?.includes(input.resolution) : config?.supportedResolutions.includes(input.resolution);
       if (config?.raw?.model_status !== 0 || !resolutionAllowed || !config.supportedDurations?.includes(input.duration)) throw Error("官方模型参数未确认");
       const benefitType = seedanceVideoBenefit(input.model, input.resolution, input.hasVideo, config.raw);
+      if (!benefitType) throw Error("官方计费项未确认");
       const rules = snapshot.rules.filter(rule => rule.benefit_type === benefitType);
       if (rules.length !== 1 || rules[0].unit !== "second") throw Error("官方积分规则未确认");
       const rule = rules[0], pricing = rule.credit_strategy?.credit_pricing_info;
@@ -67,6 +68,7 @@ function snapshotPrice(input: QuoteInput, snapshot: Snapshot) {
       // Official website: Ge(commercialConfig), Ld(sceneOptions), _getBenefitAmount and SDK tmz.
       const chargeInputVideoDuration = Boolean(config.raw.commercial_config?.resolution_price_configs?.length);
       const price = seedanceVideoPrice(input.model, input.resolution, input.hasVideo, config.raw);
+      if (isSeedance26(input.model) && (!chargeInputVideoDuration || pricing.original_credit_unit_price < pricing.credit_unit_price)) throw Error("官方 2.6 计费规则未确认");
       if (price?.amount !== undefined && (typeof price.amount !== "number" || !Number.isFinite(price.amount) || price.amount < 0)) throw Error("官方视频计费倍率未确认");
       const amount = price?.amount || 1, chargedSeconds = input.duration + (chargeInputVideoDuration ? input.referenceVideoSeconds : 0);
       const rate = pricing.credit_unit_price * amount / Math.max(pricing.min_charge_cnt, 1);
@@ -89,6 +91,7 @@ export async function freezeVideoQuote(token: string, rawInput: QuoteInput, conf
   const input = videoQuoteInput(rawInput);
   if (input.hasVideo && input.referenceVideoSeconds <= 0) throw Error("参考视频时长未确认，未提交生成");
   const benefit = seedanceVideoBenefit(input.model, input.resolution, input.hasVideo, config.raw);
+  if (!benefit) throw Error("当前账号官方视频计费项未确认，未提交生成");
   const data = { query_list: [{ resource_type: "aigc", resource_id: "generate_video", benefit_type_list: [benefit] }] };
   try {
     const [metadata, userBenefits] = await Promise.all([

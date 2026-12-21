@@ -17,7 +17,7 @@ import { videoAccountMinimumCredits } from "./video-quote.ts";
 import { readVideoBilling } from "./video-billing.ts";
 import logger from "@/lib/logger.ts";
 import { readVideoQueueSettings } from "@/lib/video-queue-settings.ts";
-import { isLongVideo } from "./seedance-contract.ts";
+import { isLongVideo, isSeedance26 } from "./seedance-contract.ts";
 
 type Task = { id: string; owner: number; kind: "image" | "video"; model: string; fingerprint: string; status: string; credential: string; account_id: string; history_id: string; result: string; error: string; deadline: number; checked_at: number; payload_path: string; requested_account_id: string; provider_hold: number; paid_started_at: number; provider_status: string; credit_before: number | null; quote_json: string | null; source_task_id: string; sample_snapshot_json: string | null; billing_json: string | null };
 database.exec(`CREATE TABLE IF NOT EXISTS canvas_tasks (
@@ -81,11 +81,14 @@ function videoQueueReason(task: Task) {
   return "等待账号余额、官方报价或提交名额确认，本视频尚未提交即梦";
 }
 const publicTask = (task: Task) => {
+  const quote = task.kind === "video" && task.paid_started_at > 0 && task.quote_json ? JSON.parse(task.quote_json) : undefined;
+  // Keep the provider's rejection text in the private receipt, not the client-facing quote.
+  if (quote) delete quote.submissionReceipt;
   const queueReason = task.kind === "video" && task.status === "queued" ? videoQueueReason(task) : undefined;
   const error = videoSubmissionReconciled(task) ? "已人工确认官网无对应记录并解除提交占槽。原任务待核，积分预留保留"
     : videoSubmissionTransportDrained(task) ? "即梦回执待确认，本地提交槽已释放。原任务待核，积分预留保留"
     : task.error || queueReason;
-  return { id: task.id, ...imagePaymentState(task), status: task.kind === "video" && task.provider_hold && task.status === "failed" ? "uncertain" : ["submitting", "preparing"].includes(task.status) ? "running" : task.status, model: task.model, ...(task.result && task.status !== "canceled" ? { data: JSON.parse(task.result).map((item: any) => ({ ...item, ...(task.model === "jimeng-video-seedance-2.5-draft" ? { jimengMode: task.source_task_id ? "final" : "draft" } : {}) })) } : {}), ...draftUpgradeState(task), ...videoBillingState(task), ...(error ? { error } : {}), ...(queueReason ? { queueReason } : {}), ...(task.kind === "video" ? { accountId: task.account_id || null, ...(task.paid_started_at > 0 && task.quote_json ? { quote: JSON.parse(task.quote_json) } : {}), creditBefore: task.credit_before, deadlineAt: task.deadline, providerStatus: task.provider_status || task.status, providerHold: Boolean(task.provider_hold) } : task.status === "canceled" && !task.fingerprint && !task.account_id ? { providerHold: false, providerStatus: "canceled" } : {}) };
+  return { id: task.id, ...imagePaymentState(task), status: task.kind === "video" && task.provider_hold && task.status === "failed" ? "uncertain" : ["submitting", "preparing"].includes(task.status) ? "running" : task.status, model: task.model, ...(task.result && task.status !== "canceled" ? { data: JSON.parse(task.result).map((item: any) => ({ ...item, ...(task.model === "jimeng-video-seedance-2.5-draft" ? { jimengMode: task.source_task_id ? "final" : "draft" } : {}) })) } : {}), ...draftUpgradeState(task), ...videoBillingState(task), ...(error ? { error } : {}), ...(queueReason ? { queueReason } : {}), ...(task.kind === "video" ? { accountId: task.account_id || null, ...(quote ? { quote } : {}), creditBefore: task.credit_before, deadlineAt: task.deadline, providerStatus: task.provider_status || task.status, providerHold: Boolean(task.provider_hold) } : task.status === "canceled" && !task.fingerprint && !task.account_id ? { providerHold: false, providerStatus: "canceled" } : {}) };
 };
 const videoQueueRoot = path.join(path.dirname(process.env.DB_PATH || "./data/jimeng.db"), "private", "video-queue");
 const payloadPath = (task: Pick<Task, "owner" | "id" | "fingerprint">) => path.join(videoQueueRoot, `${crypto.createHash("sha256").update(`${task.owner}:${task.id}:${task.fingerprint}`).digest("hex")}.json.enc`);
@@ -263,7 +266,7 @@ async function dispatchVideo(task: Task, token: string, signal: AbortSignal) {
     if (task.account_id && cooldown !== null) markFailure(task.account_id, cooldown);
     const preparation = /^(?:当前账号|原账号).*(?:报价|积分余额|暂停新视频提交|超长视频).*未提交生成/.test(message) || /^原样片[^\r\n]{0,120}(?:未提交高清(?:生成|正片)|未更换账号或提交生成)$/.test(message) ? message : error instanceof UploadError ? error.message : message === "任务已取消或超时" ? "即梦视频准备已取消或超时，尚未提交生成" : "即梦视频素材准备失败，尚未提交生成；请检查参考素材后重试";
     const rejectionLabel = receipt && [1006, 5000].includes(receipt.code) ? "即梦账号积分不足以生成本次视频" : receipt && [4013, 1015, 1019].includes(receipt.code) ? "即梦安全风控拒绝本次请求，请检查账号" : "即梦明确拒绝本次视频提交";
-    const reason = hold ? "即梦提交结果未确认；账号保持占用，未自动重提，请检查即梦生成记录" : rejected ? `${rejectionLabel}（${receipt!.code}）：${receipt!.message}；未自动重提` : preparation;
+    const reason = hold ? "即梦提交结果未确认；账号保持占用，未自动重提，请检查即梦生成记录" : rejected ? `${rejectionLabel}（${receipt!.code}），上游已拒绝，未自动重提` : preparation;
     const saved = database.prepare("UPDATE canvas_tasks SET status=CASE WHEN status='canceled' THEN status ELSE ? END, provider_status=?, provider_hold=?, credential=CASE WHEN ?=1 THEN credential ELSE '' END, error=CASE WHEN status='canceled' THEN error ELSE ? END, quote_json=CASE WHEN json_valid(quote_json) THEN json_set(quote_json,'$.submissionReceipt',json(?)) ELSE quote_json END WHERE id=? AND account_id=? AND history_id='' AND result='' AND status!='succeeded' AND paid_started_at=? AND provider_hold=? AND quote_json IS ?").run(hold ? "uncertain" : "failed", hold ? "uncertain" : "failed", Number(hold), Number(hold), reason, JSON.stringify(observation), task.id, task.account_id, current.paid_started_at, current.provider_hold, current.quote_json);
     if (!saved.changes) { logger.warn(`视频原任务状态已变化，保留提交输入 ${task.id}`); return; }
     await clearPayload(task);
@@ -454,8 +457,11 @@ export async function queryTask(owner: number, id: string) {
         const response = await request("post", "/mweb/v1/get_history_by_ids", decrypt(current.credential), { timeout: 15_000, data: { history_ids: [current.history_id], ...(current.kind === "image" ? { image_info: { width: 4096, height: 4096, format: "webp" } } : {}) } });
         const sample = current.model === "jimeng-video-seedance-2.5-draft" && !current.source_task_id;
         if (sample && Number(taskHistory(response, current.history_id)?.status) === 21) return;
-        const longQuote = isLongVideo(current.model) && current.quote_json ? JSON.parse(current.quote_json) : undefined;
-        const result = taskResult(response, current.history_id, current.kind, isLongVideo(current.model) ? { model: current.model, submitId: longQuote?.mode === "long" && longQuote.taskId === current.id && longQuote.accountId === current.account_id ? longQuote.submitId : undefined } : undefined);
+        const bound = isLongVideo(current.model) || isSeedance26(current.model);
+        const quote = bound && current.quote_json ? JSON.parse(current.quote_json) : undefined;
+        const submitId = quote?.taskId === current.id && quote.accountId === current.account_id &&
+          (isLongVideo(current.model) ? quote.mode === "long" : quote.model === current.model) ? quote.submitId : undefined;
+        const result = taskResult(response, current.history_id, current.kind, bound ? { model: current.model, submitId } : undefined);
         if (result.status === "running") return;
         if (current.kind === "image" && current.status === "succeeded" && result.status !== "succeeded") return;
         if (result.status === "failed" && current.account_id) {
@@ -466,7 +472,7 @@ export async function queryTask(owner: number, id: string) {
         if (current.kind === "video" && result.status === "succeeded") try { billing = await readVideoBilling(decrypt(current.credential), current, taskHistory(response, current.history_id)); } catch { /* Keep the successful MP4 and original credential until its exact bill is confirmed. */ }
         const payment = imagePayment(current), history = taskHistory(response, current.history_id);
         const paidImage = payment?.mode === "credits";
-        if (paidImage && result.status === "succeeded" && history?.submit_id === payment.submitId) try {
+        if (paidImage && result.status === "succeeded" && (history?.submit_id || (current.model === "jimeng-image-5.5" && history?.task?.submit_id)) === payment.submitId) try {
           billing = await readVideoBilling(decrypt(current.credential), current, history);
         } catch { /* Retain the original image and credential; only query its original bill later. */ }
         if (current.kind === "image" && current.status === "succeeded") {

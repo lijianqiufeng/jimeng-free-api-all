@@ -6,8 +6,9 @@ import util from "@/lib/util.ts";
 import { getCredit, receiveCredit, request, uploadFile } from "./core.ts";
 import logger from "@/lib/logger.ts";
 import { JimengModelConfig, resolveImageModelConfig } from "./models.ts";
-import { isPremiumFreeImageModel } from "@/lib/account-pool.ts";
+import { isPremiumFreeImageModel, MIN_PAID_CREDIT } from "@/lib/account-pool.ts";
 import { resolvePremiumImagePayment } from "./image-entitlements.ts";
+import { isSeedream55, seedream55Benefit, seedream55Config, seedream55Prices } from "./seedream-55.ts";
 
 const DEFAULT_ASSISTANT_ID = 513695;
 export const DEFAULT_MODEL = "jimeng-image-5.0-lite";
@@ -21,6 +22,7 @@ const WEB_VERSION = "7.5.0";
 const MIN_VERSION = "3.0.2";
 
 const MODEL_MAP = {
+  "jimeng-image-5.5": "high_aes_general_v55",
   "jimeng-image-5.0-pro": "high_aes_general_v50p_large",
   "jimeng-image-5.0-lite": "high_aes_general_v50",
   "jimeng-image-4.7": "high_aes_general_v43",
@@ -47,6 +49,7 @@ function isHighResImageModel(modelName: string, modelConfig?: JimengModelConfig)
 
 function getImageResolutionLevels(modelName: string) {
   if (modelName === "jimeng-image-2.0-pro") return ["1k"];
+  if (isSeedream55(modelName)) return ["3k", "2k", "1.5k"];
   if (modelName === "jimeng-image-5.0-pro") return ["4k", "2k", "1.5k"];
   if (isHighResImageModel(modelName)) return ["4k", "2k"];
   return ["1k"];
@@ -120,6 +123,17 @@ const DIMENSIONS_2K: Record<string, { width: number; height: number }> = {
   "3:4": { width: 1728, height: 2304 },
   "2:3": { width: 1664, height: 2496 },
   "9:16": { width: 1440, height: 2560 },
+};
+
+const DIMENSIONS_3K: Record<string, { width: number; height: number }> = {
+  "21:9": { width: 4368, height: 1872 },
+  "16:9": { width: 3840, height: 2160 },
+  "3:2": { width: 3504, height: 2336 },
+  "4:3": { width: 3264, height: 2448 },
+  "1:1": { width: 2880, height: 2880 },
+  "3:4": { width: 2448, height: 3264 },
+  "2:3": { width: 2336, height: 3504 },
+  "9:16": { width: 2160, height: 3840 },
 };
 
 const DIMENSIONS_1_5K: Record<string, { width: number; height: number }> = {
@@ -222,15 +236,19 @@ export async function generateImages(
   const uploadIDs: string[] = [];
 
   const modelName = _model;
-  const modelConfig = await resolveImageModelConfig(modelName, refreshToken);
+  const seedream55 = isSeedream55(modelName);
+  const modelConfig = seedream55 ? await seedream55Config(refreshToken) : await resolveImageModelConfig(modelName, refreshToken);
+  if (seedream55 && (n !== 1 || !prompt.trim() || prompt.length > Math.min(10000, modelConfig.raw.extra?.max_prompt_length ?? 10000)
+    || ratio !== "auto" && !Object.hasOwn(RATIO_VALUES, ratio))) throw Error("当前账号的 Seedream 5.5 提示词、比例或单次张数不支持，未提交生成");
   const model = modelConfig.modelReqKey || getModel(modelName);
   let resolutionType = resolution.toLowerCase();
   if (!modelConfig.supportedResolutions.includes(resolutionType)) {
-    if (onSubmitted || isPremiumFreeImageModel(model)) throw new Error("当前即梦模型不支持所选清晰度，未自动降级");
+    if (onSubmitted || seedream55 || isPremiumFreeImageModel(model)) throw new Error("当前即梦模型不支持所选清晰度，未自动降级");
     resolutionType = modelConfig.defaultResolution;
     if (resolution !== resolutionType) logger.warn(`⚠️ [分辨率] ${modelName} 不支持 ${resolution}，已自动调整为 ${resolutionType}`);
   }
 
+  const benefit = seedream55 ? seedream55Benefit(modelConfig, resolutionType, referenceImagePaths.length) : undefined;
   // 如果有参考图，逐张上传并保留顺序，供上游的多图参考字段使用。
   if (hasReferenceImages) {
     logger.info(`🖼️ [参考图] 检测到 ${referenceImagePaths.length} 张参考图 → 混合模式`);
@@ -255,6 +273,8 @@ export async function generateImages(
   const dimensionMap =
     resolutionType === "4k"
       ? DIMENSIONS_4K
+      : seedream55 && resolutionType === "3k"
+      ? DIMENSIONS_3K
       : resolutionType === "1.5k"
       ? DIMENSIONS_1_5K
       : resolutionType === "2k"
@@ -281,7 +301,7 @@ export async function generateImages(
   // 如果 prompt 里检测到且 ratio 是默认 "1:1" (可能是未传)，则覆盖。
   // 这里的风险是用户真的想 1:1 但 prompt 里有 "16:9"。
   // 鉴于这是一个 "Chat" driven API often，prompt detection is feature.
-  if (!onSubmitted && !intelligentRatio && detectedRatioKey && validRatio === "1:1") {
+  if (!onSubmitted && !seedream55 && !intelligentRatio && detectedRatioKey && validRatio === "1:1") {
     validRatio = detectedRatioKey;
   }
 
@@ -298,7 +318,11 @@ export async function generateImages(
   logger.info(`   🎯 模式: ${hasReferenceImages ? `混合(${uploadIDs.length} 张参考图)` : "文生图"}`);
   logger.info(`═══════════════════════════════════════════════════════════\n`);
 
-  if (!isPremiumFreeImageModel(model)) {
+  if (seedream55) {
+    const sizes = modelConfig.raw.resolution_map[resolutionType].image_ratio_sizes;
+    if (!sizes?.some((size: any) => size.width === finalWidth && size.height === finalHeight))
+      throw Error("当前账号所选尺寸不可用，未提交生成");
+  } else if (!isPremiumFreeImageModel(model)) {
     const { totalCredit } = await getCredit(refreshToken);
     if (totalCredit <= 0) await receiveCredit(refreshToken);
   }
@@ -485,7 +509,16 @@ export async function generateImages(
   // 输出完整请求数据用于调试
 
   beforeSubmit?.();
-  const payment = await resolvePremiumImagePayment(modelConfig, resolutionType, refreshToken);
+  if (benefit) {
+    try {
+      const [cost] = await seedream55Prices(refreshToken, [benefit]);
+      const { totalCredit } = await getCredit(refreshToken);
+      if (!Number.isFinite(totalCredit) || totalCredit < Math.max(cost, MIN_PAID_CREDIT)) throw Error("insufficient");
+    } catch {
+      throw Error("当前账号的图片报价或可用积分不足以确认本次请求，未提交生成");
+    }
+  }
+  const payment = benefit ? "credits" : await resolvePremiumImagePayment(modelConfig, resolutionType, refreshToken);
   beforeSubmit?.();
   if (payment) onPaymentPrepared?.({ mode: payment, submitId });
   const { aigc_data } = await request(
@@ -499,6 +532,7 @@ export async function generateImages(
         web_version: WEB_VERSION,
       },
       data: requestData,
+      ...(seedream55 ? { beforeSubmit } : {}),
     }
   );
   const historyId = aigc_data.history_record_id;
@@ -679,6 +713,7 @@ export async function generateImagesWithRetry(
   },
   refreshToken: string
 ): Promise<string[]> {
+  if (isSeedream55(_model)) return generateImages(_model, prompt, options, refreshToken);
   const modelConfig = await resolveImageModelConfig(_model, refreshToken);
   const resolutionLevels = isPremiumFreeImageModel(_model) ? [options.resolution?.toLowerCase() || modelConfig.defaultResolution] : getImageResolutionFallbacks(
     _model,

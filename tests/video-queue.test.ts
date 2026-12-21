@@ -110,6 +110,7 @@ if (restarting) {
   assert.equal(row("restart_canceled_preparing_fixture").paid_started_at, 0);
   assert.equal(row("restart_canceled_preparing_fixture").history_id, "");
   database.close();
+  process.exit(0); // Child fixture has completed all recovery assertions. Stop the logger and queue timers.
 } else {
   after(() => database.close());
   test("durable queue serializes uploads, pipelines accepted histories and never repeats an unknown paid request", async () => {

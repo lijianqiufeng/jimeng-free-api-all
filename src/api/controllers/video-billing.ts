@@ -1,13 +1,20 @@
 import { request } from "./core.ts";
-import { isLongVideo } from "./seedance-contract.ts";
+import { isLongVideo, isSeedance26, seedance26Benefit } from "./seedance-contract.ts";
 
 export type VideoBilling = { taskId: string; accountId: string; historyId: string; submitId: string; creditRecordId: string; amount: number; originalAmount: number; status: "Checked"; historyType: 2; checkedAt: string; mode?: "long"; benefitType?: string };
 
 /** The creation history's submit ID binds a credit record; balance changes never do. */
 export async function readVideoBilling(token: string, task: { id: string; account_id: string; history_id: string; model?: string; quote_json?: string | null }, history: any): Promise<VideoBilling | undefined> {
-  const long = isLongVideo(task.model || ""), submitId = history?.submit_id || (long ? history?.task?.submit_id : undefined);
-  const status = long ? Number(history?.status ?? history?.task?.status) : history?.status;
+  const long = isLongVideo(task.model || ""), current = isSeedance26(task.model || "");
+  const nested = long || current || task.model === "jimeng-image-5.5";
+  const submitId = history?.submit_id || (nested ? history?.task?.submit_id : undefined);
+  const status = nested ? Number(history?.status ?? history?.task?.status) : history?.status;
   if (status !== 50 || typeof submitId !== "string" || !submitId || history.task?.submit_id && history.task.submit_id !== submitId || history.history_record_id && String(history.history_record_id) !== task.history_id) return;
+  if (current) {
+    const quote = task.quote_json && JSON.parse(task.quote_json);
+    if (!quote || quote.model !== task.model || quote.taskId !== task.id || quote.accountId !== task.account_id || quote.submitId !== submitId ||
+        quote.benefitType !== seedance26Benefit(quote.model, quote.resolution, quote.hasVideo)) return;
+  }
   let longBenefit: string | undefined;
   if (long) {
     if (!task.quote_json) return;
