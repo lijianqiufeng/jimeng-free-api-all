@@ -8,6 +8,7 @@ import { database, validateApiKey } from "@/lib/database.ts";
 import accountPool, { accountTier, accountSupportsModel, requiresPaidCredit, isVideoSubmissionAccount, encrypt, decrypt, markFailure, markSuccess, readAccountSessionById, reserveVideoAccount, videoAccountUsage, videoSubmissionReconciled, videoSubmissionTransportDrained, videoReservedCredits, VIDEO_ACCOUNT_SUBMISSION_CONCURRENCY } from "@/lib/account-pool.ts";
 import { accountFailureCooldown, refreshVideoAccountBalances, resolveAuthorization } from "./auth.ts";
 import { generateImages } from "./images.ts";
+import { seedream55RatioError } from "./seedream-55.ts";
 import { request, videoSubmissionReceipt, videoSubmissionTransportError, withVideoRequestSignal, drainVideoRequests } from "./core.ts";
 import { taskHistory, taskInput, taskResult } from "./task-contract.ts";
 import { quoteSeedanceDraftUpgrade, submitSeedanceDraftUpgrade, submitSeedanceVideo, type SeedanceSubmitHooks } from "./seedance.ts";
@@ -358,6 +359,8 @@ export async function createTask(owner: number, authorization: string, body: unk
     return { status: 200, body: publicTask(previous) };
   }
   if (input.kind === "video") return enqueueVideo(owner, authorization, input, fingerprint, requestedAccountId);
+  const ratioError = seedream55RatioError(input.model, input.resolution, input.ratio);
+  if (ratioError) return { status: 400, body: { error: ratioError } };
   const credential = await resolveAuthorization(authorization, requestedAccountId, input.model, true, false, input.resolution);
   // resolveAuthorization yields: recheck for concurrent requests before inserting.
   const reserved = database.prepare("INSERT OR IGNORE INTO canvas_tasks (id, owner, kind, model, fingerprint, status, credential, account_id, deadline) VALUES (?, ?, ?, ?, ?, 'submitting', ?, ?, ?)").run(input.id, owner, input.kind, input.model, fingerprint, encrypt(credential.token), credential.accountId || "", Date.now() + 60 * 60_000);

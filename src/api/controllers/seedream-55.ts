@@ -11,6 +11,14 @@ const benefits = { "1.5k": "image_basic_v55_15k", "2k": "image_basic_v55_2k", "3
 export const isSeedream55 = (name: string) => name === SEEDREAM_55 || name === reqKey;
 type Resolution = keyof typeof benefits;
 
+// The model supports smart framing, but its 3K tier explicitly disables it.
+export function seedream55RatioError(model: string, resolution: string, ratio: string, config?: JimengModelConfig) {
+  if (!isSeedream55(model) || ratio !== "auto") return;
+  const key = resolution.toLowerCase();
+  if (key === "3k" || config?.raw?.resolution_map?.[key]?.disable_smart_scale === true)
+    return `当前账号的即梦 5.5 ${key.toUpperCase()} 不支持智能比例，请选择固定比例，未提交生成`;
+}
+
 export async function seedream55Config(token: string) {
   const config = await fetchImageModelConfigs(token, true).then(models => models.find(model => model.modelReqKey === reqKey)).catch(() => undefined);
   if (!config || config.id !== SEEDREAM_55 || config.source !== "dynamic" || config.raw?.model_status != null && config.raw.model_status !== 0) throw Error("当前账号未开放 Seedream 5.5，未提交生成");

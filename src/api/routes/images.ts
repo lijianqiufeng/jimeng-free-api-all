@@ -9,7 +9,7 @@ import util from "@/lib/util.ts";
 import db from "@/lib/database.ts";
 import { AccountPriorityError, assertNewAccountAllowed } from "@/lib/account-priority.ts";
 import { requiresPaidCredit } from "@/lib/account-pool.ts";
-import { quoteSeedream55 } from "@/api/controllers/seedream-55.ts";
+import { quoteSeedream55, seedream55RatioError } from "@/api/controllers/seedream-55.ts";
 
 const MAX_REFERENCE_IMAGES = 10;
 
@@ -67,7 +67,8 @@ export default {
           _.isUndefined(v) || (_.isArray(v) && _.every(v, _.isString))
         )
         .validate("headers.authorization", _.isString);
-      // refresh_token切分
+      const ratioError = seedream55RatioError(request.body.model || DEFAULT_MODEL, request.body.resolution || "2k", request.body.ratio);
+      if (ratioError) throw new APIException(EX.API_REQUEST_PARAMS_INVALID, ratioError);
       const credential = await resolveAuthorization(request.headers.authorization, undefined, request.body.model || DEFAULT_MODEL, false, false, request.body.resolution || "2k");
       const token = credential.token;
       const statsKey = credential.managedKey || token;

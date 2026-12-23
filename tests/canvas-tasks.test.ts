@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import axios from "axios";
 import { database, createApiKey, validateApiKey } from "@/lib/database.ts";
@@ -330,6 +331,24 @@ test("a preview cover does not count as a completed selected image", async () =>
     assert.deepEqual(urls, ["https://example.com/full.webp"]);
     assert.equal(historyPolls, 2);
   } finally { historyStatus = 50; historySequence = null; historyPolls = 0; }
+});
+
+test("5.5 refuses new smart 3K tasks before account lookup but replays the original task by ID", async () => {
+  const bad = { ...input, id: "canvas_smart_3k_1234567890", model: "jimeng-image-5.5", ratio: "auto", resolution: "3k" };
+  const before = [submissions, uploaded];
+  const rejection = await createTask(owner, "unusable", bad);
+  assert.equal(rejection.status, 400);
+  assert.match((rejection.body as any).error, /3K 不支持智能比例/);
+  assert.equal(database.prepare("SELECT id FROM canvas_tasks WHERE id=?").get(bad.id), undefined);
+  const fingerprint = createHash("sha256").update(JSON.stringify(taskInput(bad))).digest("hex");
+  database.prepare("INSERT INTO canvas_tasks(id,owner,kind,model,fingerprint,status,result,deadline) VALUES(?,?,'image',?,?,'succeeded',?,?)")
+    .run(bad.id, owner, bad.model, fingerprint, JSON.stringify([{ url: "https://example.com/old.png" }]), Date.now() + 60000);
+  const replay = await createTask(owner, authorization, bad);
+  assert.equal(replay.status, 200);
+  assert.equal((replay.body as any).status, "succeeded");
+  assert.equal((await createTask(owner, authorization, { ...bad, ratio: "1:1" })).status, 409);
+  assert.equal((await queryTask(owner, bad.id)).body.status, "succeeded");
+  assert.deepEqual([submissions, uploaded], before);
 });
 
 test("all canvas Jimeng models send intelligent ratio on the original single-image draft", async () => {

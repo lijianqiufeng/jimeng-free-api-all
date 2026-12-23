@@ -8,7 +8,7 @@ import logger from "@/lib/logger.ts";
 import { JimengModelConfig, resolveImageModelConfig } from "./models.ts";
 import { isPremiumFreeImageModel, MIN_PAID_CREDIT } from "@/lib/account-pool.ts";
 import { resolvePremiumImagePayment } from "./image-entitlements.ts";
-import { isSeedream55, seedream55Benefit, seedream55Config, seedream55Prices } from "./seedream-55.ts";
+import { isSeedream55, seedream55Benefit, seedream55Config, seedream55Prices, seedream55RatioError } from "./seedream-55.ts";
 
 const DEFAULT_ASSISTANT_ID = 513695;
 export const DEFAULT_MODEL = "jimeng-image-5.0-lite";
@@ -248,6 +248,8 @@ export async function generateImages(
     if (resolution !== resolutionType) logger.warn(`⚠️ [分辨率] ${modelName} 不支持 ${resolution}，已自动调整为 ${resolutionType}`);
   }
 
+  const ratioError = seedream55RatioError(modelName, resolutionType, ratio, modelConfig);
+  if (ratioError) throw Error(ratioError);
   const benefit = seedream55 ? seedream55Benefit(modelConfig, resolutionType, referenceImagePaths.length) : undefined;
   // 如果有参考图，逐张上传并保留顺序，供上游的多图参考字段使用。
   if (hasReferenceImages) {
